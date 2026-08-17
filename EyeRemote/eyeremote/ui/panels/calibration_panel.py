@@ -1,6 +1,6 @@
 """
-Screen 7 — Calibration Panel (inside main page content area).
-Adaptive calibration only — incremental retraining if model already exists.
+Calibration Panel — shown inside the main page content area for existing users.
+New users go through CalibrationScreen instead.
 """
 
 import threading
@@ -11,7 +11,7 @@ import numpy as np
 import pyautogui
 
 from eyeremote.core.gaze import GazeEstimator
-from eyeremote.core.calibration.adaptive import run_adaptive_calibration, run_accuracy_test
+from eyeremote.core.calibration.common import run_accuracy_test
 
 from eyeremote import config, notification
 from eyeremote.database import save_calibration, save_accuracy, has_calibration, get_calibration
@@ -33,22 +33,22 @@ def _format_date(iso: Optional[str]) -> str:
 
 def _accuracy_label(deg: Optional[float]) -> str:
     if deg is None:
-        return "Not tested"
+        return "Not tested yet"
     if deg < 1.0:
-        return f"✓ Good  ({deg:.2f}° avg error)"
+        return f"Good  ({deg:.2f}° avg error)"
     if deg < 2.0:
-        return f"⚠ Fair  ({deg:.2f}° avg error)"
-    return f"✗ Poor  ({deg:.2f}° avg error) — try recalibrating"
+        return f"Fair  ({deg:.2f}° avg error)"
+    return f"Poor  ({deg:.2f}° avg error)"
 
 
 def _accuracy_colour(deg: Optional[float]) -> str:
     if deg is None:
         return config.FG2
     if deg < 1.0:
-        return "#4caf50"   # green
+        return "#4caf50"
     if deg < 2.0:
-        return "#ff9800"   # orange
-    return "#f44336"       # red
+        return "#ff9800"
+    return "#f44336"
 
 
 class CalibrationPanel(tk.Frame):
@@ -69,7 +69,6 @@ class CalibrationPanel(tk.Frame):
         already = has_calibration(uid) if uid else False
         has_data = (config.TRAIN_DATA_DIR / f"user_{uid}.npz").exists() if uid else False
 
-        # Last saved accuracy + date from DB
         last_accuracy = None
         last_accuracy_date = None
         if already and uid:
@@ -78,73 +77,129 @@ class CalibrationPanel(tk.Frame):
                 last_accuracy = row["accuracy_px"]
                 last_accuracy_date = row["accuracy_date"]
 
-        # ── Centre everything ──────────────────────────────────────────────
+        # ── Scrollable centre container ────────────────────────────────────
         centre = tk.Frame(self, bg=config.BG)
         centre.place(relx=0.5, rely=0.5, anchor="center")
         self.bind("<Configure>",
                   lambda e: centre.place(relx=0.5, rely=0.5, anchor="center"))
 
-        tk.Label(centre, text="Calibration", bg=config.BG, fg=config.ACCENT,
-                 font=config.FONT_HEADER).pack(pady=(0, 16))
+        # ── Page title ─────────────────────────────────────────────────────
+        tk.Label(centre, text="Calibration",
+                 bg=config.BG, fg=config.ACCENT,
+                 font=("Segoe UI", 20, "bold")).pack(pady=(0, 4))
+
+        tk.Label(centre,
+                 text="Boost edge/corner accuracy, or fully recalibrate if accuracy is poor.",
+                 bg=config.BG, fg=config.FG2,
+                 font=config.FONT_SMALL).pack(pady=(0, 20))
+
+        # ── Status label ───────────────────────────────────────────────────
+        self._status_var = tk.StringVar(value="")
+        tk.Label(centre, textvariable=self._status_var,
+                 bg=config.BG, fg=config.ACCENT,
+                 font=config.FONT_SMALL).pack(pady=(0, 8))
 
         if already and has_data:
-            btn_label = "Improve Model"
-            steps = [
-                "✓  Your existing model will be updated",
-                "✓  30 new points collected across the screen",
-                "✓  All previous data kept — accuracy improves over time",
-            ]
+            self._build_boost_ui(centre)
         else:
-            btn_label = "Start Calibration"
-            steps = [
-                "①  9 fixed anchor points  (bootstrap)",
-                "②  30 random points across the screen",
-                "③  Model trains automatically when done",
-            ]
+            self._build_new_user_ui(centre)
 
-        for s in steps:
-            tk.Label(centre, text=s, bg=config.BG, fg=config.FG,
-                     font=config.FONT_BODY, justify="left").pack(anchor="w", pady=2)
+        # ── Accuracy section ───────────────────────────────────────────────
+        if already:
+            tk.Frame(centre, bg=config.BTN_BG, height=1).pack(fill="x", pady=(24, 16))
+            self._build_accuracy_ui(centre, last_accuracy, last_accuracy_date)
 
-        tk.Label(centre, text="Keep your head still and follow each dot with your eyes.",
-                 bg=config.BG, fg=config.FG2,
-                 font=config.FONT_SMALL).pack(pady=(12, 4))
+    def _build_new_user_ui(self, parent):
+        info_frame = tk.Frame(parent, bg=config.BG2, padx=20, pady=16)
+        info_frame.pack(fill="x", pady=(0, 20))
 
-        tk.Label(centre, text="Sit 50–70 cm from the screen  ·  Press Esc to stop early",
+        tk.Label(info_frame, text="First-Time Setup",
+                 bg=config.BG2, fg=config.ACCENT,
+                 font=config.FONT_BODY).pack(anchor="w", pady=(0, 8))
+
+        for step in ("49 calibration points across a 7×7 grid",
+                     "Model trains automatically when done",
+                     "Keep your head still — follow each dot"):
+            row = tk.Frame(info_frame, bg=config.BG2)
+            row.pack(anchor="w", pady=2)
+            tk.Label(row, text="›", bg=config.BG2, fg=config.ACCENT,
+                     font=config.FONT_BODY).pack(side="left", padx=(0, 8))
+            tk.Label(row, text=step, bg=config.BG2, fg=config.FG,
+                     font=config.FONT_BODY).pack(side="left")
+
+        tk.Label(parent,
+                 text="Sit 30–40 cm from the screen  ·  Press Esc to cancel",
                  bg=config.BG, fg=config.FG2,
                  font=config.FONT_SMALL).pack(pady=(0, 16))
 
-        self._status_var = tk.StringVar(value="")
-        tk.Label(centre, textvariable=self._status_var, bg=config.BG,
-                 fg=config.ACCENT, font=config.FONT_BODY).pack(pady=(0, 12))
+        AccentButton(parent, text="Start Calibration",
+                     command=self._start,
+                     padx=40, pady=16).pack()
 
-        AccentButton(centre, text=btn_label, command=self._start,
+    def _build_boost_ui(self, parent):
+        tk.Label(parent, text="Boost Sessions",
+                 bg=config.BG, fg=config.FG,
+                 font=config.FONT_BODY).pack(pady=(0, 4))
+
+        tk.Label(parent,
+                 text="Adds focused training points to your existing model.\n"
+                      "Sit 30–40 cm from the screen  ·  Press Esc to cancel",
+                 bg=config.BG, fg=config.FG2,
+                 font=config.FONT_SMALL, justify="center").pack(pady=(0, 16))
+
+        boost_row = tk.Frame(parent, bg=config.BG)
+        boost_row.pack(pady=(0, 20))
+
+        GhostButton(boost_row, text="Edge",
+                    command=lambda: self._start_boost("edge"),
+                    padx=28, pady=12).pack(side="left", padx=6)
+        GhostButton(boost_row, text="Corner",
+                    command=lambda: self._start_boost("corner"),
+                    padx=28, pady=12).pack(side="left", padx=6)
+
+        tk.Frame(parent, bg=config.BTN_BG, height=1).pack(fill="x", pady=(0, 16))
+
+        tk.Label(parent, text="Full Recalibration",
+                 bg=config.BG, fg=config.FG,
+                 font=config.FONT_BODY).pack(pady=(0, 4))
+
+        tk.Label(parent,
+                 text="Wipes the existing model and runs a fresh 7×7 grid.\n"
+                      "Use this if accuracy is still poor after boosting.",
+                 bg=config.BG, fg=config.FG2,
+                 font=config.FONT_SMALL, justify="center").pack(pady=(0, 12))
+
+        AccentButton(parent, text="Recalibrate",
+                     command=self._start,
                      padx=32, pady=14).pack()
 
-        # ── Accuracy section (only if calibration exists) ──────────────────
-        if already:
-            tk.Frame(centre, bg=config.BTN_BG, height=1).pack(fill="x", pady=(20, 8))
+    def _build_accuracy_ui(self, parent, last_accuracy, last_accuracy_date):
+        tk.Label(parent, text="Accuracy Test",
+                 bg=config.BG, fg=config.FG,
+                 font=config.FONT_BODY).pack(pady=(0, 8))
 
-            tk.Label(centre, text="Accuracy Test", bg=config.BG, fg=config.ACCENT,
-                     font=config.FONT_BODY).pack()
+        # Score badge
+        score_frame = tk.Frame(parent, bg=config.BG2, padx=20, pady=12)
+        score_frame.pack(fill="x", pady=(0, 8))
 
-            self._accuracy_var = tk.StringVar(value=_accuracy_label(last_accuracy))
-            self._accuracy_lbl = tk.Label(
-                centre, textvariable=self._accuracy_var,
-                bg=config.BG, fg=_accuracy_colour(last_accuracy),
-                font=config.FONT_SMALL,
-            )
-            self._accuracy_lbl.pack(pady=(4, 2))
+        self._accuracy_var = tk.StringVar(value=_accuracy_label(last_accuracy))
+        self._accuracy_lbl = tk.Label(
+            score_frame, textvariable=self._accuracy_var,
+            bg=config.BG2, fg=_accuracy_colour(last_accuracy),
+            font=("Segoe UI", 14, "bold"))
+        self._accuracy_lbl.pack()
 
-            # Last tested date
-            date_str = _format_date(last_accuracy_date)
-            self._acc_date_var = tk.StringVar(value=date_str)
-            tk.Label(centre, textvariable=self._acc_date_var,
-                     bg=config.BG, fg=config.FG2,
-                     font=config.FONT_SMALL).pack(pady=(0, 8))
+        date_str = _format_date(last_accuracy_date)
+        self._acc_date_var = tk.StringVar(value=date_str)
+        tk.Label(score_frame, textvariable=self._acc_date_var,
+                 bg=config.BG2, fg=config.FG2,
+                 font=config.FONT_SMALL).pack(pady=(4, 0))
 
-            GhostButton(centre, text="🎯  Test Accuracy", command=self._test_accuracy,
-                        padx=20, pady=8).pack()
+        GhostButton(parent, text="Run Accuracy Test",
+                    command=self._test_accuracy,
+                    padx=32, pady=14).pack()
+
+    # ── Actions ────────────────────────────────────────────────────────────
 
     def _start(self):
         if self._running:
@@ -154,7 +209,7 @@ class CalibrationPanel(tk.Frame):
         if uid is None:
             return
         controller.stop()
-        ms = getattr(root, "current_frame", None)  # MainScreen
+        ms = getattr(root, "current_frame", None)
         if ms and hasattr(ms, "_stop_camera"):
             ms._stop_camera()
         if ms and hasattr(ms, "_home_panel_ref") and ms._home_panel_ref:
@@ -172,30 +227,9 @@ class CalibrationPanel(tk.Frame):
             gaze = controller._estimator
             controller.estimator_locked = True
 
-            existing_X, existing_y = None, None
-            session_num = 0
-            if has_calibration(user_id):
-                row = get_calibration(user_id)
-                try:
-                    gaze.load_model(row["model_path"])
-                except Exception:
-                    pass
-                existing_X, existing_y = _load_train_data(user_id)
-                session_num = (row["points_used"] or 0) // 30
-
-            # First session = 10 points, subsequent sessions = 50
-            # New user: 10 adaptive points (bootstrap already provides 50)
-            # Returning user: 50 adaptive points
-            n_pts = 10 if existing_X is None or len(existing_X) == 0 else 50
-            X, y, dots_shown = run_adaptive_calibration(
-                gaze,
-                num_random_points=n_pts,
-                retrain_every=10,
-                show_predictions=False,
-                camera_index=config.CAMERA_INDEX,
-                existing_X=existing_X,
-                existing_y=existing_y,
-            )
+            from eyeremote.core.calibration.grid_calibration import run_grid_calibration
+            feats, targs = run_grid_calibration(gaze, camera_index=config.CAMERA_INDEX)
+            X, y, dots_shown = feats, targs, 49
 
             if len(X) == 0:
                 controller.estimator_locked = False
@@ -208,8 +242,7 @@ class CalibrationPanel(tk.Frame):
             _save_train_data(user_id, X, y)
 
             sw, sh = pyautogui.size()
-            save_calibration(user_id, str(model_path), sw, sh,
-                             points_used=dots_shown)
+            save_calibration(user_id, str(model_path), sw, sh, points_used=dots_shown)
             ok = True
         except Exception as e:
             print(f"[calibration_panel] {e}")
@@ -289,6 +322,61 @@ class CalibrationPanel(tk.Frame):
             self._accuracy_var.set("Test cancelled or failed.")
             self._accuracy_lbl.config(fg=config.FG2)
             notification.toast("Accuracy test did not complete.", "warning")
+
+    def _start_boost(self, zone: str):
+        if self._running:
+            return
+        root = self._get_root()
+        uid = root.current_user_id if root else None
+        if uid is None or not has_calibration(uid):
+            return
+        controller.stop()
+        ms = getattr(root, "current_frame", None)
+        if ms and hasattr(ms, "_stop_camera"):
+            ms._stop_camera()
+        if ms and hasattr(ms, "_home_panel_ref") and ms._home_panel_ref:
+            ms._home_panel_ref._cancel_countdown()
+        self._status_var.set(f"Preparing {zone} boost…")
+        self.update()
+        root.withdraw()
+        self._running = True
+        threading.Thread(target=self._run_boost, args=(uid, zone), daemon=True).start()
+
+    def _run_boost(self, user_id: int, zone: str):
+        from eyeremote.core.calibration.boost_calibration import run_boost_calibration
+        try:
+            if controller._estimator is None:
+                controller._estimator = GazeEstimator(model_name=controller.model_type)
+            gaze = controller._estimator
+            controller.estimator_locked = True
+            row = get_calibration(user_id)
+            gaze.load_model(row["model_path"])
+            existing_X, existing_y = _load_train_data(user_id)
+
+            from eyeremote.shared_camera import shared_camera
+            all_X, all_y = run_boost_calibration(
+                gaze, zone, existing_X, existing_y,
+                get_frame=shared_camera.get_frame,
+            )
+
+            if all_X is None:
+                controller.estimator_locked = False
+                self._running = False
+                self.after(0, lambda: self._done(False))
+                return
+
+            sw, sh = pyautogui.size()
+            model_path = config.MODELS_DIR / f"user_{user_id}.pkl"
+            gaze.save_model(str(model_path))
+            _save_train_data(user_id, all_X, all_y)
+            save_calibration(user_id, str(model_path), sw, sh, points_used=len(all_X))
+            ok = True
+        except Exception as e:
+            print(f"[calibration_panel] boost {zone}: {e}")
+            ok = False
+        controller.estimator_locked = False
+        self._running = False
+        self.after(0, lambda: self._done(ok))
 
     def _skip(self):
         if self._on_done:

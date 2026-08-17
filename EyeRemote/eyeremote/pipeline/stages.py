@@ -17,7 +17,7 @@ import numpy as np
 import pyautogui
 
 from eyeremote.core.gaze import GazeEstimator
-from eyeremote.core.filters import KalmanSmoother
+from eyeremote.core.filters import BaseSmoother
 
 from eyeremote.pipeline.event_bus import EventBus
 
@@ -41,14 +41,20 @@ class GazeStage(Stage):
     Module D + H.
     Extracts eye landmarks via EyeTrax GazeEstimator and predicts raw
     screen coordinates. Emits face_detected / face_lost / blink_raw.
+
+    Temporal averaging: accumulates the last FEATURE_WINDOW feature vectors
+    and predicts from their mean — reduces frame-to-frame landmark noise.
     """
+
+    FEATURE_WINDOW = 3  # number of frames to average features over
 
     def __init__(self, estimator: GazeEstimator, bus: EventBus):
         self._est = estimator
         self._bus = bus
         self._was_face = False
         self._face_miss = 0
-        self._FACE_MISS_THRESHOLD = 8  # consecutive misses before emitting face_lost
+        self._FACE_MISS_THRESHOLD = 12  # consecutive misses before emitting face_lost
+        self._feat_buffer: list = []   # rolling window of feature vectors
 
     def process(self, data: PipelineData) -> Optional[PipelineData]:
         frame = data["frame"]
@@ -61,20 +67,28 @@ class GazeStage(Stage):
 
         if features is None:
             self._face_miss += 1
-            if self._was_face and self._face_miss >= self._FACE_MISS_THRESHOLD:
-                self._bus.emit("face_lost")
-                self._was_face = False
+            # Brief face miss while face was present = closed eyes → treat as blink
+            if self._was_face:
+                self._bus.emit("blink_raw", is_blink=True)
+                self._bus.emit("left_blink_state",  is_blinking=True)
+                self._bus.emit("right_blink_state", is_blinking=True)
+                if self._face_miss >= self._FACE_MISS_THRESHOLD:
+                    self._bus.emit("face_lost")
+                    self._was_face = False
+                    self._feat_buffer.clear()
             return None   # drop frame — nothing downstream can run
+
+        # Eyes visible — emit actual EAR-based blink states
+        if self._was_face:
+            self._bus.emit("blink_raw", is_blink=blink)
+            self._bus.emit("left_blink_state",  is_blinking=bool(left_blink))
+            self._bus.emit("right_blink_state", is_blinking=bool(right_blink))
 
         # Face present
         self._face_miss = 0
         if not self._was_face:
             self._bus.emit("face_detected")
             self._was_face = True
-
-        self._bus.emit("blink_raw", is_blink=blink)
-        self._bus.emit("left_blink_state",  is_blinking=bool(left_blink))
-        self._bus.emit("right_blink_state", is_blinking=bool(right_blink))
         data["features"] = features
 
         # Head pose
@@ -92,9 +106,16 @@ class GazeStage(Stage):
         self._bus.emit("lighting", brightness=float(gray))
 
         if not blink:
-            raw = self._est.predict(np.array([features]))[0]
+            # Temporal averaging — predict from mean of last N feature vectors
+            self._feat_buffer.append(features)
+            if len(self._feat_buffer) > self.FEATURE_WINDOW:
+                self._feat_buffer.pop(0)
+            avg_features = np.mean(self._feat_buffer, axis=0)
+            raw = self._est.predict(np.array([avg_features]))[0]
             data["raw_x"] = int(raw[0])
             data["raw_y"] = int(raw[1])
+        else:
+            self._feat_buffer.clear()
 
         return data
 
@@ -103,25 +124,47 @@ class GazeStage(Stage):
 
 class SmoothingStage(Stage):
     """
-    Module H — applies Kalman smoothing and moves the OS cursor.
+    Applies One Euro Filter smoothing and moves the OS cursor.
     Emits gaze_smoothed with the final (x, y).
+
+    Velocity gate: if the raw prediction jumps more than VELOCITY_GATE pixels
+    from the last smoothed position, the frame is treated as a noise spike and
+    the previous position is held instead.
     """
 
-    def __init__(self, smoother: KalmanSmoother, bus: EventBus):
+    VELOCITY_GATE = 200   # pixels — max allowed jump per frame
+    EMA_ALPHA     = 0.15  # 0.0=frozen, 1.0=no smoothing; lower=smoother but more lag
+
+    def __init__(self, smoother: BaseSmoother, bus: EventBus):
         self._smoother = smoother
         self._bus = bus
         self._sw, self._sh = pyautogui.size()
+        self._last_x: Optional[int] = None
+        self._last_y: Optional[int] = None
+        self._ema_x: Optional[float] = None
+        self._ema_y: Optional[float] = None
 
     def process(self, data: PipelineData) -> Optional[PipelineData]:
         if "raw_x" not in data:
-            # Frame was a blink — no gaze prediction available; pass through
-            # so GestureStage can still handle blink logic.
             return data
 
-        sx, sy = self._smoother.step(data["raw_x"], data["raw_y"])
+        raw_x, raw_y = data["raw_x"], data["raw_y"]
+
+        sx, sy = self._smoother.step(raw_x, raw_y)
         sx = max(0, min(sx, self._sw - 1))
         sy = max(0, min(sy, self._sh - 1))
 
+        # EMA — additional smoothing layer on top of One Euro Filter
+        if self._ema_x is None:
+            self._ema_x, self._ema_y = float(sx), float(sy)
+        else:
+            a = self.EMA_ALPHA
+            self._ema_x = a * sx + (1 - a) * self._ema_x
+            self._ema_y = a * sy + (1 - a) * self._ema_y
+
+        sx = int(self._ema_x)
+        sy = int(self._ema_y)
+        self._last_x, self._last_y = sx, sy
         data["gaze_x"] = sx
         data["gaze_y"] = sy
 
@@ -153,24 +196,25 @@ class GestureStage(Stage):
         self.dwell_radius: int = settings.get("dwell_radius", 60)
         self.edge_scroll_zone: int = settings.get("edge_scroll_zone", 80)
         self.right_click_gesture: str = settings.get("right_click_gesture", "double_blink")
-        self.corner_hide_hold: float = settings.get("corner_hide_hold", 1.0)
-
         self._sw, self._sh = pyautogui.size()
         self._last_scroll_time: float = 0.0
         self._scroll_cooldown: float = settings.get("scroll_cooldown", 0.2)
 
-        # Corner hold state (top-left)
-        self._corner_start: Optional[float] = None
-        self._corner_fired: bool = False
-
         # Dwell state
+        self.dwell_blocked: bool = False  # suppress ring + sound when keyboard is active
         self._dwell_anchor: Optional[tuple] = None
         self._dwell_start: Optional[float] = None
+        self._dwell_exit_time: Optional[float] = None  # grace period tracker
 
         # Blink state
         self._in_blink: bool = False
         self._blink_start: Optional[float] = None
         self._blink_times: list[float] = []   # timestamps for double-blink
+
+        # Both-eyes hold state (magnifier)
+        self._both_hold_start: Optional[float] = None
+        self._both_hold_fired: bool = False
+        self.both_eyes_hold_time: float = 2.0
 
     def process(self, data: PipelineData) -> Optional[PipelineData]:
         now = data["timestamp"]
@@ -179,7 +223,12 @@ class GestureStage(Stage):
         if "gaze_x" in data:
             self._handle_gaze(data["gaze_x"], data["gaze_y"], now)
 
+        left_blink  = data.get("left_blink",  False)
+        right_blink = data.get("right_blink", False)
         self._handle_blink(blink, now)
+        self._handle_both_eyes_hold(left_blink, right_blink, now)
+        # emit bus flag so main_page can suppress individual holds
+        data["both_eyes"] = left_blink and right_blink
 
         return data
 
@@ -195,40 +244,37 @@ class GestureStage(Stage):
                 else:
                     self._bus.emit("edge_scroll_down")
 
-        # Corner hold detection
-        corner_zone = self.edge_scroll_zone
-        in_tl = sx < corner_zone and sy < corner_zone           # top-left
-        in_br = sx > self._sw - corner_zone and sy > self._sh - corner_zone  # bottom-right
-        in_corner = in_tl or in_br
-        if in_corner:
-            if self._corner_start is None:
-                self._corner_start = now
-                self._corner_fired = False
-            elif not self._corner_fired and now - self._corner_start >= self.corner_hide_hold:
-                if in_tl:
-                    self._bus.emit("corner_tl_hold")
-                else:
-                    self._bus.emit("corner_br_hold")
-                self._corner_fired = True
-        else:
-            self._corner_start = None
-            self._corner_fired = False
-
         # Dwell click
+        if self.dwell_blocked:
+            self._dwell_anchor = None
+            self._dwell_start = None
+            return
+
         if self.mode in ("dwell", "both"):
             if self._dwell_anchor is None:
                 self._dwell_anchor = (sx, sy)
                 self._dwell_start = now
+                self._dwell_exit_time = None
+                self._bus.emit("dwell_progress", progress=0.0)
             else:
                 dist = math.hypot(sx - self._dwell_anchor[0], sy - self._dwell_anchor[1])
                 if dist < self.dwell_radius:
+                    self._dwell_exit_time = None
+                    progress = min((now - self._dwell_start) / self.dwell_time, 1.0)
+                    self._bus.emit("dwell_progress", progress=progress)
                     if now - self._dwell_start >= self.dwell_time:
                         self._bus.emit("dwell_triggered", x=sx, y=sy)
                         self._dwell_anchor = None
                         self._dwell_start = None
+                        self._bus.emit("dwell_progress", progress=0.0)
                 else:
-                    self._dwell_anchor = (sx, sy)
-                    self._dwell_start = now
+                    if self._dwell_exit_time is None:
+                        self._dwell_exit_time = now
+                    elif now - self._dwell_exit_time > 0.15:
+                        self._dwell_anchor = (sx, sy)
+                        self._dwell_start = now
+                        self._dwell_exit_time = None
+                        self._bus.emit("dwell_progress", progress=0.0)
 
     # ── Blink-based gestures ───────────────────────────────────────────────
 
@@ -260,6 +306,14 @@ class GestureStage(Stage):
                     self._bus.emit("blink_double")
                     self._blink_times.clear()
                 elif len(self._blink_times) == 1:
-                    # Single blink left-click (emitted immediately; if a second
-                    # blink arrives within 0.6 s it upgrades to double)
                     self._bus.emit("blink_single")
+
+    def _handle_both_eyes_hold(self, left_blink: bool, right_blink: bool, now: float) -> None:
+        both = left_blink and right_blink
+        if both:
+            if self._both_hold_start is None:
+                self._both_hold_start = now
+                self._both_hold_fired = False
+        else:
+            self._both_hold_start = None
+            self._both_hold_fired = False

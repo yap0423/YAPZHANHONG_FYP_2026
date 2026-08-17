@@ -3,16 +3,13 @@ import tkinter as tk
 from pathlib import Path
 
 APP_NAME = "EyeRemote"
-APP_DATA = Path(os.environ.get("APPDATA", Path.home())) / APP_NAME
+APP_DATA = Path(__file__).resolve().parent.parent / "data"
 DB_PATH = APP_DATA / "eyeremote.db"
 MODELS_DIR = APP_DATA / "models"
 TRAIN_DATA_DIR = APP_DATA / "training_data"
-TUNE_DIR = APP_DATA / "tune"
-
 APP_DATA.mkdir(parents=True, exist_ok=True)
 MODELS_DIR.mkdir(parents=True, exist_ok=True)
 TRAIN_DATA_DIR.mkdir(parents=True, exist_ok=True)
-TUNE_DIR.mkdir(parents=True, exist_ok=True)
 
 # ── Screen size & scale factor ─────────────────────────────────────────────
 def _get_screen_size():

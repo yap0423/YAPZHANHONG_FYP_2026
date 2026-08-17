@@ -5,40 +5,67 @@ Fully gaze-friendly: all controls use DwellButton (no checkboxes, radios, or sli
 
 import json
 import tkinter as tk
+from pathlib import Path
+
+from PIL import Image, ImageTk
 
 from eyeremote import config, notification
 from eyeremote.database import get_toolbox, update_toolbox
 from eyeremote.gaze_controller import controller
 from eyeremote.ui.widgets import DwellButton, AccentButton, GhostButton
 
+_ASSETS = Path(__file__).parent.parent.parent.parent / "assets"
+_TOOL_IMAGES = {
+    "default":     _ASSETS / "left_click.png",
+    "right_click": _ASSETS / "right_click.png",
+    "drag_drop":   _ASSETS / "drag_drop.png",
+}
+_icon_cache: dict = {}
+
+def _load_icon(key: str, size: int) -> "ImageTk.PhotoImage | None":
+    path = _TOOL_IMAGES.get(key)
+    if path is None or not path.exists():
+        return None
+    cache_key = (key, size)
+    if cache_key in _icon_cache:
+        return _icon_cache[cache_key]
+    r = int(config.FG[1:3], 16)
+    g = int(config.FG[3:5], 16)
+    b = int(config.FG[5:7], 16)
+    img = Image.open(path).convert("RGBA").resize((size, size), Image.LANCZOS)
+    data = img.load()
+    for y in range(img.height):
+        for x in range(img.width):
+            pr, pg, pb, pa = data[x, y]
+            if pa > 0:
+                brightness = (pr + pg + pb) / 3
+                new_a = int(pa * (1.0 - brightness / 255))
+                data[x, y] = (r, g, b, new_a)
+    photo = ImageTk.PhotoImage(img)
+    _icon_cache[cache_key] = photo
+    return photo
+
 _TOOL_DEFS = [
     {
         "key": "default",
-        "icon": "🖱",
-        "name": "Default",
-        "desc": "Move cursor via gaze and left-click with edge scroll. "
+        "icon": "👆",
+        "name": "Left Click",
+        "desc": "Move cursor via gaze and left-click. "
                 "Core function — always active, cannot be removed.",
         "locked": True,
     },
     {
         "key": "right_click",
-        "icon": "👆",
+        "icon": "☰",
         "name": "Right Click",
         "desc": "Perform a right-click using gaze. Useful for context menus.",
         "locked": False,
     },
     {
-        "key": "left_click",
-        "icon": "🖱",
-        "name": "Left Click",
-        "desc": "Perform an explicit left-click using gaze, independent of dwell.",
-        "locked": False,
-    },
-    {
-        "key": "scroll",
-        "icon": "↕",
-        "name": "Scroll",
-        "desc": "Scroll pages by looking at screen edges or using arrow buttons.",
+        "key": "double_click",
+        "icon": "⧉",
+        "name": "Double Click",
+        "desc": "Double-click using gaze. Use for opening files and folders.",
         "locked": False,
     },
     {
@@ -117,25 +144,25 @@ class ToolBoxPanel(tk.Frame):
 
         self._divider(univ)
 
-        # Blink Pattern
-        self._blink_pat_var = tk.StringVar(value=self._load(s, "blink_pattern", "double"))
-        self._field(univ, "Blink Pattern",
-                    "Trigger type used by all blink-based tools.")
-        # on_change wired after timeout widgets are created
-        self._seg_row(univ, [("Double Blink", "double"), ("Single Blink", "single")],
-                      self._blink_pat_var)
+        # Edge Scroll Zone
+        self._field(univ, "Edge Scroll Zone",
+                    "Top/bottom % of screen that triggers edge scroll.")
+        self._scroll_zone_var = tk.IntVar(value=self._load(s, "tool_scroll_zone", 10))
+        self._tool_vars.setdefault("scroll", {})["zone_var"] = self._scroll_zone_var
+        self._stepper(univ, self._scroll_zone_var, 1, 10, 1, "%", is_int=True)
 
         self._divider(univ)
 
-        # Double Blink Window stepper
-        self._blink_timeout_var = tk.DoubleVar(value=self._load(s, "blink_timeout", 0.5))
-        self._timeout_title = self._field(univ, "Double Blink Window",
-                                           "Max time gap between two blinks to count as double.")
-        self._timeout_stepper = self._stepper(univ, self._blink_timeout_var, 0.2, 1.0, 0.1, " s")
+        # Edge Scroll Speed
+        self._field(univ, "Edge Scroll Speed", "")
+        _speed_map = {"Slow": 500, "Normal": 200, "Fast": 50}
+        saved_ms = self._load(s, "tool_scroll_speed", 200)
+        saved_label = min(_speed_map, key=lambda k: abs(_speed_map[k] - saved_ms))
+        self._scroll_speed_var = tk.StringVar(value=saved_label)
+        self._tool_vars["scroll"]["speed_var"] = self._scroll_speed_var
+        self._tool_vars["scroll"]["speed_map"] = _speed_map
+        self._seg_row(univ, [("Slow", "Slow"), ("Normal", "Normal"), ("Fast", "Fast")], self._scroll_speed_var)
 
-        # Now wire on_change and apply initial state
-        self._blink_pat_var.trace_add("write", lambda *_: self._on_blink_pattern_change())
-        self._on_blink_pattern_change()
 
         # ── Toolbar Order ──────────────────────────────────────────────────
         self._sec(inner, "TOOLBAR ORDER")
@@ -156,8 +183,12 @@ class ToolBoxPanel(tk.Frame):
         self._sec(inner, "BLINK GESTURES")
         blink_card = self._card(inner)
         tk.Label(blink_card,
-                 text="Hold times for eye-blink system shortcuts.",
+                 text="Eye-blink system shortcuts.",
                  bg=config.BG2, fg=config.FG2, font=config.FONT_SMALL).pack(anchor="w", pady=(0, 8))
+
+        self._field(blink_card, "👁👁 Triple Blink  —  Hide / Show Toolbar",
+                    "Blink three times quickly to hide or show the floating toolbar.")
+        self._divider(blink_card)
 
         self._left_hold_var = tk.DoubleVar(value=self._load(s, "left_blink_hold", 2.0))
         self._field(blink_card, "Left Eye Hold  —  Start / Pause Gaze",
@@ -170,13 +201,6 @@ class ToolBoxPanel(tk.Frame):
         self._field(blink_card, "Right Eye Hold  —  Collapse / Restore",
                     "Hold right eye closed for this long to collapse or restore the window.")
         self._stepper(blink_card, self._right_hold_var, 0.5, 5.0, 0.5, " s")
-
-        self._divider(blink_card)
-
-        self._corner_hold_var = tk.DoubleVar(value=self._load(s, "corner_hide_hold", 1.0))
-        self._field(blink_card, "Corner Hold Duration",
-                    "Top-left: collapse/restore interface. Bottom-right (toolbar mode only): hide/show toolbar.")
-        self._stepper(blink_card, self._corner_hold_var, 0.5, 3.0, 0.5, " s")
 
         # ── Save / Reset ───────────────────────────────────────────────────
         btn_row = tk.Frame(inner, bg=config.BG)
@@ -196,7 +220,15 @@ class ToolBoxPanel(tk.Frame):
         # Header row
         hdr = tk.Frame(card, bg=config.BG2)
         hdr.pack(fill="x", pady=(0, 6))
-        tk.Label(hdr, text=f"{tdef['icon']}  {tdef['name']}",
+        photo = _load_icon(key, config._s(20))
+        if photo:
+            lbl = tk.Label(hdr, image=photo, bg=config.BG2)
+            lbl.image = photo  # prevent GC
+            lbl.pack(side="left", padx=(0, 6))
+            header_text = tdef['name']
+        else:
+            header_text = f"{tdef['icon']}  {tdef['name']}"
+        tk.Label(hdr, text=header_text,
                  bg=config.BG2, fg=config.FG,
                  font=("Segoe UI", config._s(13), "bold")).pack(side="left")
         if tdef["locked"]:
@@ -230,50 +262,13 @@ class ToolBoxPanel(tk.Frame):
                      font=config.FONT_SMALL).pack(anchor="w", pady=(6, 4))
             tr = tk.Frame(card, bg=config.BG2)
             tr.pack(anchor="w")
-            for lbl in ["✓  Left Click", "✓  Edge Scroll"]:
+            for lbl in ["✓  Dwell"]:
                 tk.Label(tr, text=lbl, bg=config.BG2, fg=config.FG,
                          font=config.FONT_BODY).pack(side="left", padx=(0, 24))
 
-        elif key == "scroll":
-            tk.Label(card, text="Trigger", bg=config.BG2, fg=config.FG2,
-                     font=config.FONT_SMALL).pack(anchor="w", pady=(6, 2))
-            trig_var = tk.StringVar(value=self._load(s, "tool_scroll", "edge"))
-            tv["trigger_var"] = trig_var
-            self._seg_row(card, [("Edge Scroll", "edge"), ("Arrow Buttons", "arrows")], trig_var)
-
-            self._divider(card)
-            tk.Label(card, text="Scroll Zone (%)",
-                     bg=config.BG2, fg=config.FG2, font=config.FONT_SMALL).pack(
-                anchor="w", pady=(6, 2))
-            tk.Label(card,
-                     text="Top/bottom % of screen that triggers edge scroll.",
-                     bg=config.BG2, fg=config.FG2, font=config.FONT_SMALL).pack(anchor="w")
-            zone_var = tk.IntVar(value=self._load(s, "tool_scroll_zone", 10))
-            tv["zone_var"] = zone_var
-            self._stepper(card, zone_var, 1, 10, 1, "%", is_int=True)
-
-            self._divider(card)
-            tk.Label(card, text="Scroll Speed",
-                     bg=config.BG2, fg=config.FG2, font=config.FONT_SMALL).pack(
-                anchor="w", pady=(6, 2))
-            _speed_map = {"Slow": 500, "Normal": 200, "Fast": 50}
-            saved_ms = self._load(s, "tool_scroll_speed", 200)
-            # Find closest label
-            saved_label = min(_speed_map, key=lambda k: abs(_speed_map[k] - saved_ms))
-            speed_var = tk.StringVar(value=saved_label)
-            tv["speed_var"] = speed_var
-            tv["speed_map"] = _speed_map
-            self._seg_row(card, [("Slow", "Slow"), ("Normal", "Normal"), ("Fast", "Fast")], speed_var)
-
         else:
-            tk.Label(card, text="Trigger", bg=config.BG2, fg=config.FG2,
+            tk.Label(card, text="Trigger: Dwell", bg=config.BG2, fg=config.FG2,
                      font=config.FONT_SMALL).pack(anchor="w", pady=(6, 2))
-            defaults = {"right_click": "dwell", "left_click": "blink",
-                        "drag_drop": "dwell", "keyboard": "dwell"}
-            db_col = f"tool_{key}"
-            trig_var = tk.StringVar(value=self._load(s, db_col, defaults.get(key, "dwell")))
-            tv["trigger_var"] = trig_var
-            self._seg_row(card, [("Dwell", "dwell"), ("Blink", "blink")], trig_var)
 
     # ── Toolbar order chips ────────────────────────────────────────────────
 
@@ -286,9 +281,19 @@ class ToolBoxPanel(tk.Frame):
                 continue
             chip = tk.Frame(self._order_frame, bg=config.BTN_BG, padx=10, pady=8)
             chip.pack(side="left", padx=(0, 8), pady=2)
-            tk.Label(chip, text=f"{tdef['icon']}  {tdef['name']}",
+            chip_hdr = tk.Frame(chip, bg=config.BTN_BG)
+            chip_hdr.pack(pady=(0, 6))
+            chip_photo = _load_icon(key, config._s(18))
+            if chip_photo:
+                chip_lbl = tk.Label(chip_hdr, image=chip_photo, bg=config.BTN_BG)
+                chip_lbl.image = chip_photo
+                chip_lbl.pack(side="left", padx=(0, 4))
+                chip_name = tdef['name']
+            else:
+                chip_name = f"{tdef['icon']}  {tdef['name']}"
+            tk.Label(chip_hdr, text=chip_name,
                      bg=config.BTN_BG, fg=config.FG,
-                     font=("Segoe UI", config._s(11), "bold")).pack(pady=(0, 6))
+                     font=("Segoe UI", config._s(11), "bold")).pack(side="left")
             arrow_row = tk.Frame(chip, bg=config.BTN_BG)
             arrow_row.pack()
             DwellButton(arrow_row, text="  ←  ", padx=10, pady=6,
@@ -416,24 +421,6 @@ class ToolBoxPanel(tk.Frame):
                     command=_inc).pack(side="left")
         return frame
 
-    def _on_blink_pattern_change(self):
-        is_double = self._blink_pat_var.get() == "double"
-        dim = config.FG2
-        act = config.FG
-        for w in (self._timeout_title,):
-            try:
-                w.config(fg=act if is_double else dim)
-            except Exception:
-                pass
-        for child in self._timeout_stepper.winfo_children():
-            try:
-                if isinstance(child, DwellButton):
-                    child.configure(state="normal" if is_double else "disabled")
-                elif isinstance(child, tk.Label):
-                    child.config(fg=(config.ACCENT if is_double else dim))
-            except Exception:
-                pass
-
     # ── Layout helpers ─────────────────────────────────────────────────────
 
     def _card(self, parent, pady=(0, 6)) -> tk.Frame:
@@ -474,19 +461,11 @@ class ToolBoxPanel(tk.Frame):
             tv = self._tool_vars
             kwargs = dict(
                 dwell_threshold=round(float(self._dwell_var.get()), 1),
-                blink_pattern=self._blink_pat_var.get(),
-                blink_timeout=round(float(self._blink_timeout_var.get()), 1),
                 toolbar_order=json.dumps(self._toolbar_order),
                 left_blink_hold=round(float(self._left_hold_var.get()), 1),
                 right_blink_hold=round(float(self._right_hold_var.get()), 1),
-                corner_hide_hold=round(float(self._corner_hold_var.get()), 1),
             )
-            for key in ("right_click", "left_click", "drag_drop", "keyboard"):
-                if key in tv and "trigger_var" in tv[key]:
-                    kwargs[f"tool_{key}"] = tv[key]["trigger_var"].get()
             if "scroll" in tv:
-                if "trigger_var" in tv["scroll"]:
-                    kwargs["tool_scroll"] = tv["scroll"]["trigger_var"].get()
                 if "zone_var" in tv["scroll"]:
                     kwargs["tool_scroll_zone"] = int(tv["scroll"]["zone_var"].get())
                 if "speed_var" in tv["scroll"]:
@@ -516,19 +495,15 @@ class ToolBoxPanel(tk.Frame):
         if ms:
             ms._LEFT_BLINK_HOLD  = round(float(self._left_hold_var.get()), 1)
             ms._RIGHT_BLINK_HOLD = round(float(self._right_hold_var.get()), 1)
-        controller.corner_hide_hold = round(float(self._corner_hold_var.get()), 1)
         controller.apply_settings()
 
         notification.toast("Tool Box settings saved.", "success")
 
     def _reset(self):
         self._dwell_var.set(0.8)
-        self._blink_pat_var.set("double")
-        self._blink_timeout_var.set(0.5)
         # Refresh all segmented button highlights
         for var, btns, refresh in self._seg_registry:
             refresh()
-        self._on_blink_pattern_change()
         # Reset tool toggles
         self._toolbar_order = list(_DEFAULT_ORDER)
         for tdef in _TOOL_DEFS:

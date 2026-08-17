@@ -18,8 +18,7 @@ class RidgeModel(BaseModel):
 
     def _native_train(self, X, y):
         self.model.fit(X, y)
-        print(f"[eyeremote] RidgeCV best alpha={self.model.alpha_:.4f} (n={len(X)})",
-              flush=True)
+        print(f"[eyeremote] RidgeCV best alpha={self.model.alpha_:.4f} (n={len(X)})", flush=True)
 
     def _native_predict(self, X):
         return self.model.predict(X)

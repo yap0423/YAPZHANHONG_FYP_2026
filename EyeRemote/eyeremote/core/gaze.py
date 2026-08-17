@@ -10,6 +10,7 @@ import urllib.request
 import cv2
 import numpy as np
 
+from eyeremote.core.constants import LEFT_EYE_INDICES, MUTUAL_INDICES, RIGHT_EYE_INDICES
 from eyeremote.core.models import BaseModel, create_model
 
 
@@ -179,7 +180,6 @@ class GazeEstimator:
             return None, False, False, False
 
         landmarks = result.face_landmarks[0]
-        h, w = image.shape[:2]
 
         all_points = np.array(
             [(lm.x, lm.y, lm.z) for lm in landmarks], dtype=np.float32
@@ -207,12 +207,24 @@ class GazeEstimator:
         if inter_eye_dist > 1e-7:
             rotated_points /= inter_eye_dist
 
-        # Head pose from MediaPipe rotation matrix (used as fallback model features)
-        mp_yaw   = np.arctan2(R[1, 0], R[0, 0])
-        mp_pitch = np.arctan2(-R[2, 0], np.sqrt(R[2, 1] ** 2 + R[2, 2] ** 2))
-        mp_roll  = np.arctan2(R[2, 1], R[2, 2])
+        subset_indices = LEFT_EYE_INDICES + RIGHT_EYE_INDICES + MUTUAL_INDICES
+        if all_points.shape[0] <= max(subset_indices):
+            raise RuntimeError(
+                "FaceLandmarker returned too few landmarks for the configured indices. "
+                f"Got {all_points.shape[0]} landmarks, but need index {max(subset_indices)}. "
+                "Use a FaceLandmarker model that outputs iris landmarks "
+                "(e.g. the default face_landmarker.task)."
+            )
+        eye_landmarks = rotated_points[subset_indices]
+        features = eye_landmarks.flatten()
+
+        # Head pose from MediaPipe rotation matrix (used as model features)
+        yaw   = np.arctan2(R[1, 0], R[0, 0])
+        pitch = np.arctan2(-R[2, 0], np.sqrt(R[2, 1] ** 2 + R[2, 2] ** 2))
+        roll  = np.arctan2(R[2, 1], R[2, 2])
 
         # Head pose for display via solvePnP (world-aligned, matches register screen)
+        h, w = image.shape[:2]
         _idxs = [1, 152, 33, 263, 61, 291]
         pts_2d = np.array(
             [(landmarks[i].x * w, landmarks[i].y * h) for i in _idxs],
@@ -246,39 +258,13 @@ class GazeEstimator:
 
         self.last_head_pose = (d_yaw, d_pitch, d_roll)
 
-        # Distance from transformation matrix
+        # Distance from transformation matrix (display only, not used in features)
         self.last_distance_cm: float = 0.0
         if result.facial_transformation_matrixes:
             mat = result.facial_transformation_matrixes[0]
             self.last_distance_cm = abs(float(mat[2][3]))
 
-        # ── Feature vector: 8D iris-based features ─────────────────────────────
-        # Iris center position normalised to eye dimensions — precise, head-pose
-        # invariant, and low-dimensional enough for polynomial Ridge (degree=2 → 44D).
-        #
-        # Left eye landmarks:  outer=33, inner=133, top=159, bottom=145, iris=468
-        # Right eye landmarks: outer=263, inner=362, top=386, bottom=374, iris=473
-
-        if len(landmarks) < 478:
-            # Iris landmarks (468-477) not available — cannot compute features
-            return None, False, False, False
-
-        def _iris_norm(iris_idx, outer_idx, inner_idx, top_idx, bot_idx):
-            ix = landmarks[iris_idx].x
-            iy = landmarks[iris_idx].y
-            ex_w = abs(landmarks[inner_idx].x - landmarks[outer_idx].x) + 1e-9
-            ey_h = abs(landmarks[bot_idx].y   - landmarks[top_idx].y)   + 1e-9
-            nx = (ix - landmarks[outer_idx].x) / ex_w
-            ny = (iy - landmarks[top_idx].y)   / ey_h
-            return nx, ny
-
-        l_ix, l_iy = _iris_norm(468, 33,  133, 159, 145)
-        r_ix, r_iy = _iris_norm(473, 263, 362, 386, 374)
-
-        features = np.array(
-            [l_ix, l_iy, r_ix, r_iy, mp_yaw, mp_pitch, mp_roll, self.last_distance_cm],
-            dtype=np.float32,
-        )
+        features = np.concatenate([features, [yaw, pitch, roll]])
 
         # Blink detection
         left_eye_inner = np.array([landmarks[133].x, landmarks[133].y])

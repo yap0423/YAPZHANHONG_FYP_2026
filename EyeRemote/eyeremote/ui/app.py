@@ -12,7 +12,19 @@ from eyeremote.database import init_db
 
 class App(tk.Tk):
     def __init__(self):
+        try:
+            import ctypes
+            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("EyeRemote.App")
+        except Exception:
+            pass
         super().__init__()
+        try:
+            from pathlib import Path
+            icon = Path(__file__).resolve().parent.parent.parent / "assets" / "icon.ico"
+            if icon.exists():
+                self.iconbitmap(str(icon))
+        except Exception:
+            pass
         init_db()
         import threading
         from eyeremote.camera_utils import detect_cameras

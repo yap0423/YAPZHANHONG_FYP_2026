@@ -1,13 +1,8 @@
-from eyeremote.core.calibration.adaptive import run_adaptive_calibration
 from eyeremote.core.calibration.grid_calibration import run_grid_calibration
-from eyeremote.core.calibration.five_point import run_5_point_calibration
-from eyeremote.core.calibration.dense_grid import run_dense_grid_calibration
-from eyeremote.core.calibration.lissajous import run_lissajous_calibration
+from eyeremote.core.calibration.boost_calibration import run_boost_calibration, boost_points
 
 __all__ = [
-    "run_adaptive_calibration",
     "run_grid_calibration",
-    "run_5_point_calibration",
-    "run_dense_grid_calibration",
-    "run_lissajous_calibration",
+    "run_boost_calibration",
+    "boost_points",
 ]

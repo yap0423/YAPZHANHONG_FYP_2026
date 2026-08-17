@@ -47,7 +47,8 @@ class DwellButton(tk.Canvas):
     def __init__(self, master, text: str, command=None,
                  bg=None, fg=None, font=None, padx=12, pady=6,
                  accent=False, state="normal", grow_right=False,
-                 grow=False, on_expand=None, on_collapse=None, **kwargs):
+                 grow=False, on_expand=None, on_collapse=None,
+                 image=None, **kwargs):
         for k in ("activebackground", "activeforeground", "relief",
                   "cursor", "width", "bd", "highlightthickness"):
             kwargs.pop(k, None)
@@ -59,6 +60,7 @@ class DwellButton(tk.Canvas):
         self._padx     = padx
         self._pady     = pady
         self._text     = text
+        self._image    = image   # optional PhotoImage for icon display
         self._enabled    = (state != "disabled")
         self._grow_right = grow_right
         self._grow       = grow
@@ -109,10 +111,13 @@ class DwellButton(tk.Canvas):
         self.create_rectangle(pad, pad, w - pad, h - pad,
                               fill=self._cur_bg, outline="")
 
-        # Text centred on canvas
-        fc = config.FG2 if not self._enabled else self._fg
-        self.create_text(w // 2, h // 2, text=self._text,
-                         fill=fc, font=self._font, anchor="center")
+        # Icon or text centred on canvas
+        if self._image is not None:
+            self.create_image(w // 2, h // 2, image=self._image, anchor="center")
+        else:
+            fc = config.FG2 if not self._enabled else self._fg
+            self.create_text(w // 2, h // 2, text=self._text,
+                             fill=fc, font=self._font, anchor="center")
 
         # Progress line outside the button rect
         if self._progress > 0.01:
@@ -298,6 +303,7 @@ class DwellButton(tk.Canvas):
             if self._cmd and self._enabled:
                 self._cooldown = True
                 self.after(800, lambda: setattr(self, "_cooldown", False))
+                self._play_click()
                 self._cmd()
             return
         self._anim_id = self.after(30, self._animate)
@@ -325,7 +331,16 @@ class DwellButton(tk.Canvas):
     def _on_click_ev(self, _=None):
         if self._cmd and self._enabled:
             self._on_leave()
+            self._play_click()
             self._cmd()
+
+    def _play_click(self):
+        try:
+            from eyeremote import notification
+            from eyeremote.notification import _audio_enabled
+            notification.beep(_audio_enabled(), kind="click")
+        except Exception:
+            pass
 
     # ── State / configure ──────────────────────────────────────────────────
 

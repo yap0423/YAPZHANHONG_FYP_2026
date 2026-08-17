@@ -93,8 +93,12 @@ _ROWS_SYM = [
     ["ABC",",","SPACE",".","↵"],
 ]
 
+# Action row — appended below every keyboard view
+_ROWS_ACTION = [["◀","▶","🔊 Speak","Copy","Paste","Cut","All","Clear"]]
+
 # Keys that should render as special accent-coloured function keys
-_FUNC_KEYS = {"⇧","⌫","↵","?123","ABC","=\\<","123","SPACE"}
+_FUNC_KEYS = {"⇧","⌫","↵","?123","ABC","=\\<","123","SPACE",
+              "◀","▶","🔊 Speak","Copy","Paste","Cut","All","Clear"}
 
 _KEY_D   = 100       # key size (width = height for normal keys)
 _FUNC_W  = 108       # wider rect for function keys (⇧, ⌫, ↵)
@@ -118,11 +122,14 @@ class _DwellKey(tk.Canvas):
         is_func  = label in ("⇧","⌫","↵")
         is_mode  = label in ("?123","ABC","=\\<","123")
 
+        is_action = label in ("🔊 Speak", "Copy", "Paste", "Cut", "All", "Clear", "◀", "▶")
         if self._is_space:
             bw, bh = _SPACE_W, _KEY_D
         elif is_mode:
             bw, bh = _MODE_W, _KEY_D
         elif is_func:
+            bw, bh = _FUNC_W, _KEY_D
+        elif is_action:
             bw, bh = _FUNC_W, _KEY_D
         else:
             bw, bh = _KEY_D, _KEY_D
@@ -290,24 +297,6 @@ class KeyboardPanel(tk.Frame):
             self._pred_btns.append(btn)
         self._textbox.bind("<KeyRelease>", lambda _: self._update_predictions())
 
-        # Text action toolbar
-        action_frame = tk.Frame(self, bg=config.BG)
-        action_frame.pack(pady=(2, 4))
-        for label, cmd in [
-            ("◀ Back",     self._cursor_back),
-            ("Next ▶",     self._cursor_next),
-            ("🔊 Speak",   self._speak),
-            ("Copy",       self._copy),
-            ("Paste",      self._paste),
-            ("Cut",        self._cut),
-            ("Select All", self._select_all),
-            ("Clear",      self._clear),
-        ]:
-            DwellButton(
-                action_frame, text=label, command=cmd,
-                font=config.FONT_SMALL, padx=16, pady=8,
-            ).pack(side="left", padx=2)
-
         # Keyboard container — at the bottom
         self._kb_container = tk.Frame(self, bg=config.BG)
         self._kb_container.pack(side="bottom", pady=4)
@@ -330,7 +319,7 @@ class KeyboardPanel(tk.Frame):
 
         # Build all keys without triggering intermediate redraws
         self._kb_container.pack_propagate(False)
-        for row_keys in rows:
+        for row_keys in _ROWS_ACTION + rows:
             row_frame = tk.Frame(self._kb_container, bg=config.BG)
             row_frame.pack(pady=half_gap)
             for k in row_keys:
@@ -346,7 +335,8 @@ class KeyboardPanel(tk.Frame):
     # ── Key press handler ─────────────────────────────────────────────────────
 
     def _key_press(self, label: str):
-        notification.beep()
+        from eyeremote.notification import _audio_enabled
+        notification.beep(_audio_enabled(), kind="click")
 
         # Mode switches
         if label == "?123":
@@ -387,6 +377,21 @@ class KeyboardPanel(tk.Frame):
         if label == "SPACE":
             self._textbox.insert("insert", " ")
             self._update_predictions()
+            return
+
+        # Action row
+        _actions = {
+            "◀":        self._cursor_back,
+            "▶":        self._cursor_next,
+            "🔊 Speak": self._speak,
+            "Copy":     self._copy,
+            "Paste":    self._paste,
+            "Cut":      self._cut,
+            "All":      self._select_all,
+            "Clear":    self._clear,
+        }
+        if label in _actions:
+            _actions[label]()
             return
 
         # Regular character
@@ -494,7 +499,6 @@ class KeyboardPanel(tk.Frame):
         except tk.TclError:
             text = self._textbox.get("1.0", "end-1c")
         pyperclip.copy(text)
-        pyautogui.hotkey("ctrl", "c")
         notification.toast("Copied to clipboard", "success")
 
     def _paste(self):

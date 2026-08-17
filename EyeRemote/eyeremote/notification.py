@@ -17,10 +17,21 @@ def set_root(root: tk.Misc) -> None:
     _root_ref = root
 
 
-def toast(message: str, kind: str = "info", duration_ms: int = 2500) -> None:
-    """Show a small auto-dismissing overlay notification."""
+def _audio_enabled() -> bool:
+    """Check controller's audio_enabled flag; default True if not available."""
+    try:
+        from eyeremote.gaze_controller import controller
+        return controller.audio_enabled
+    except Exception:
+        return True
+
+
+def toast(message: str, kind: str = "info", duration_ms: int = 2500, beep: bool = True) -> None:
+    """Show a small auto-dismissing overlay notification with optional audio."""
     if _root_ref is None:
         return
+    if beep and _audio_enabled():
+        _root_ref.after(0, lambda: _play_tone(kind))
     _root_ref.after(0, lambda: _show_toast(message, kind, duration_ms))
 
 
@@ -67,17 +78,36 @@ def _show_toast(message: str, kind: str, duration_ms: int) -> None:
     win.after(duration_ms, _fade_out)
 
 
-def beep(audio_enabled: bool = True) -> None:
-    """Play a short click/beep sound if audio feedback is enabled."""
+# ── Audio ──────────────────────────────────────────────────────────────────────
+
+# (freq_hz, duration_ms) per event kind
+_TONES = {
+    "success": [(880, 80), (1100, 100)],   # two rising tones
+    "error":   [(400, 120), (300, 120)],   # two falling tones
+    "warning": [(600, 100)],               # single mid tone
+    "info":    [(880, 80)],                # single short tone
+    "click":   None,                        # system click sound
+    "scroll":  None,                        # system default beep (closest to scroll)
+}
+
+
+def beep(audio_enabled: bool = True, kind: str = "click") -> None:
+    """Play audio feedback for the given event kind."""
     if not audio_enabled:
         return
-    threading.Thread(target=_play_beep, daemon=True).start()
+    threading.Thread(target=_play_tone, args=(kind,), daemon=True).start()
 
 
-def _play_beep() -> None:
+def _play_tone(kind: str = "click") -> None:
+    tones = _TONES.get(kind, _TONES["info"])
     try:
         import winsound
-        winsound.Beep(880, 80)
+        if tones is None:
+            alias = "SystemAsterisk" if kind == "scroll" else "SystemHand"
+            winsound.PlaySound(alias, winsound.SND_ALIAS | winsound.SND_ASYNC)
+        else:
+            for freq, dur in tones:
+                winsound.Beep(freq, dur)
     except Exception:
         try:
             import os

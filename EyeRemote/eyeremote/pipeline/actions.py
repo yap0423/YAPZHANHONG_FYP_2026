@@ -37,9 +37,6 @@ class ActionExecutor:
     def _register(self) -> None:
         b = self._bus
         b.on("dwell_triggered",  self._on_dwell)
-        b.on("blink_single",     self._on_blink_single)
-        b.on("blink_double",     self._on_blink_double)
-        b.on("blink_long",       self._on_blink_long)
         b.on("edge_scroll_up",   self._on_scroll_up)
         b.on("edge_scroll_down", self._on_scroll_down)
         b.on("gaze_smoothed",    self._on_gaze_smoothed)
@@ -47,9 +44,6 @@ class ActionExecutor:
     def unregister(self) -> None:
         b = self._bus
         b.off("dwell_triggered",  self._on_dwell)
-        b.off("blink_single",     self._on_blink_single)
-        b.off("blink_double",     self._on_blink_double)
-        b.off("blink_long",       self._on_blink_long)
         b.off("edge_scroll_up",   self._on_scroll_up)
         b.off("edge_scroll_down", self._on_scroll_down)
         b.off("gaze_smoothed",    self._on_gaze_smoothed)
@@ -61,46 +55,50 @@ class ActionExecutor:
             return
         tool = self.active_tool
         if tool == "right_click":
+            self._bus.emit("hide_cursor")
             pyautogui.rightClick(x, y)
+            self._bus.emit("auto_tool", tool="default")
         elif tool == "drag_drop":
             if not self._drag_anchored:
+                self._bus.emit("hide_cursor")
                 pyautogui.moveTo(x, y)
                 pyautogui.mouseDown()
                 self._drag_anchored = True
-                return  # no beep on pick-up; wait for drop
+                self._bus.emit("drag_state", active=True)
+                self._beep()
+                return
             else:
+                self._bus.emit("hide_cursor")
                 pyautogui.moveTo(x, y)
                 pyautogui.mouseUp()
                 self._drag_anchored = False
-        else:
-            pyautogui.click(x, y)
-        self._beep()
-
-    def _on_blink_single(self) -> None:
-        if self.blocked: return
-        pyautogui.click()
-        self._beep()
-
-    def _on_blink_double(self) -> None:
-        if self.blocked: return
-        pyautogui.rightClick()
-        self._beep()
-
-    def _on_blink_long(self, duration: float) -> None:
-        if self.blocked: return
-        pyautogui.rightClick()
+                self._bus.emit("drag_state", active=False)
+        elif tool == "double_click":
+            self._double_click(x, y)
+        else:  # default
+            self._single_click(x, y)
         self._beep()
 
     def _on_scroll_up(self) -> None:
         if self.blocked: return
         x, y = self._last_gaze if self._last_gaze else (0, 0)
         pyautogui.scroll(10, x=x, y=y)
+        self._beep(kind="scroll")
 
     def _on_scroll_down(self) -> None:
         if self.blocked: return
         x, y = self._last_gaze if self._last_gaze else (0, 0)
         pyautogui.scroll(-10, x=x, y=y)
+        self._beep(kind="scroll")
 
+
+    def _single_click(self, x: int, y: int) -> None:
+        self._bus.emit("hide_cursor")
+        pyautogui.click(x, y)
+
+    def _double_click(self, x: int, y: int) -> None:
+        self._bus.emit("hide_cursor")
+        pyautogui.click(x, y, clicks=2, interval=0.2)
 
     def _on_gaze_smoothed(self, x: int, y: int) -> None:
         self._last_gaze = (x, y)
@@ -109,6 +107,6 @@ class ActionExecutor:
 
     # ── Audio ──────────────────────────────────────────────────────────────
 
-    def _beep(self) -> None:
+    def _beep(self, kind: str = "click") -> None:
         from eyeremote import notification
-        notification.beep(self.audio_enabled)
+        notification.beep(self.audio_enabled, kind=kind)

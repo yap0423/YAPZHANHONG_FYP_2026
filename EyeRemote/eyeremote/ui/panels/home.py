@@ -187,12 +187,8 @@ class HomePanel(tk.Frame):
             def _sv(row, key, default="—"):
                 try: return row[key]
                 except Exception: return default
-            _filter_names = {"none": "Off", "kalman": "Light",
-                             "kalman_ema": "Smooth", "kde": "Strong"}
-            model_val  = "Ridge"
-            filter_val = _filter_names.get(_sv(sett, "filter_type", ""), "Off")
-            self._row(sett_card, "Model",  model_val)
-            self._row(sett_card, "Filter", filter_val)
+            self._row(sett_card, "Model",  "Ridge")
+            self._row(sett_card, "Filter", "One Euro")
             dwell_val = float(tbx["dwell_threshold"]) if tbx and tbx["dwell_threshold"] else 0.8
             self._row(sett_card, "Dwell",  f"{dwell_val:.1f} s")
             audio = "On" if _sv(sett, "audio_feedback", 1) else "Off"
@@ -470,13 +466,15 @@ class HomePanel(tk.Frame):
         if not self._alive():
             return
         import cv2
+        from eyeremote.ui.face_guide import apply_face_guide
         self._last_frame = frame
         try:
-            h, w = frame.shape[:2]
+            guided, _, _ = apply_face_guide(frame, self._st_face)
+            h, w = guided.shape[:2]
             tw, th = config._s(240), config._s(180)
             scale = min(tw / w, th / h)
             nw, nh = int(w * scale), int(h * scale)
-            rgb = cv2.cvtColor(cv2.resize(frame, (nw, nh)), cv2.COLOR_BGR2RGB)
+            rgb = cv2.cvtColor(cv2.resize(guided, (nw, nh)), cv2.COLOR_BGR2RGB)
             img = ImageTk.PhotoImage(Image.fromarray(rgb))
             self._cam_label.configure(image=img, width=nw, height=nh)
             self._cam_label.image = img
@@ -614,8 +612,13 @@ class HomePanel(tk.Frame):
     def _on_head_distance(self, cm: float) -> None:
         if not self._alive(): return
         self._st_dist = cm
-        colour = config.GREEN if cm <= 30 else "#ff9800"
-        self._dist_val.config(text=f"{cm:.0f} cm", fg=colour)
+        if 30 <= cm <= 40:
+            colour, hint = "#4caf50", f"{cm:.0f} cm"
+        elif cm < 30:
+            colour, hint = "#f44336", f"{cm:.0f} cm  (too close)"
+        else:
+            colour, hint = "#ff9800", f"{cm:.0f} cm  (too far)"
+        self._dist_val.config(text=hint, fg=colour)
         self._update_status()
 
     def _on_lighting(self, brightness: float) -> None:
@@ -652,7 +655,9 @@ class HomePanel(tk.Frame):
             issues.append("head tilted")
         if abs(self._st_roll) > 10:
             issues.append("head rolled")
-        if self._st_dist > 30:
+        if self._st_dist > 0 and self._st_dist < 30:
+            issues.append("too close")
+        elif self._st_dist > 40:
             issues.append("too far")
 
         all_issues = critical + issues

@@ -47,7 +47,7 @@ class GuidanceScreen(tk.Frame):
         tk.Label(
             self,
             text="Centre your face inside the oval.\n"
-                 "Stay 50–70 cm from the camera.",
+                 "Stay 30–40 cm from the camera.",
             bg=config.BG, fg=config.FG2, font=config.FONT_SMALL,
             justify="center",
         ).pack(pady=(6, 2))

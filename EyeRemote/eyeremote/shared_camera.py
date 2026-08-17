@@ -39,6 +39,7 @@ class _SharedCamera:
                         cap.release()
                         time.sleep(0.5)
                         continue
+                    cap.set(cv2.CAP_PROP_FPS, 60)
                     self._cap = cap
                 except Exception:
                     self._cap = None

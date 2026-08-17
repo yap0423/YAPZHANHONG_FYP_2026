@@ -16,11 +16,10 @@ import numpy as np
 import pyautogui
 
 from eyeremote.core.gaze import GazeEstimator
-from eyeremote.core.calibration.adaptive import run_adaptive_calibration, run_accuracy_test
-from eyeremote.core.filters import KalmanSmoother, make_kalman
+from eyeremote.core.calibration.common import run_accuracy_test
 
 from eyeremote import config
-from eyeremote.database import save_calibration, save_accuracy, has_calibration, get_calibration, add_user
+from eyeremote.database import save_calibration, save_accuracy, add_user, has_calibration
 from eyeremote.ui.widgets import TitleBar, AccentButton, GhostButton
 from eyeremote.gaze_controller import controller
 
@@ -42,22 +41,6 @@ def _save_train_data(user_id: int, X: np.ndarray, y: np.ndarray) -> None:
     np.savez(str(_train_data_path(user_id)), X=X, y=y)
 
 
-def _tune_path(user_id: int) -> Path:
-    return config.TUNE_DIR / f"user_{user_id}.npz"
-
-
-def save_tune_data(user_id: int, cov: np.ndarray) -> None:
-    """Save tuned Kalman measurementNoiseCov to disk."""
-    np.savez(str(_tune_path(user_id)), cov=cov)
-
-
-def load_tune_data(user_id: int) -> Optional[np.ndarray]:
-    """Load tuned Kalman measurementNoiseCov from disk, or None if not present."""
-    p = _tune_path(user_id)
-    if p.exists():
-        return np.load(str(p))["cov"]
-    return None
-
 
 class CalibrationScreen(tk.Frame):
     def __init__(self, master, first_time: bool = False, on_done=None, **kwargs):
@@ -72,59 +55,68 @@ class CalibrationScreen(tk.Frame):
     def _build_ui(self):
         TitleBar(self, title="Calibration").pack(fill="x")
 
-        uid = self._get_uid()
-        already = has_calibration(uid) if uid else False
-        has_data = _train_data_path(uid).exists() if uid else False
+        # ── Centre card ────────────────────────────────────────────────────
+        outer = tk.Frame(self, bg=config.BG)
+        outer.place(relx=0.5, rely=0.5, anchor="center")
+        self.bind("<Configure>",
+                  lambda e: outer.place(relx=0.5, rely=0.5, anchor="center"))
 
-        heading = (
-            "Welcome! Let's calibrate the eye tracker."
-            if self._first_time
-            else "Recalibrate — Improve Your Model"
-        )
-        tk.Label(self, text=heading, bg=config.BG, fg=config.FG,
-                 font=config.FONT_HEADER, wraplength=400).pack(pady=(20, 6))
-
-        if already and has_data:
-            info = (
-                "Your existing model will be loaded and improved with new\n"
-                "calibration data. All previous samples are kept.\n\n"
-                "Follow the dots: keep still and focus on each one."
-            )
-        else:
-            info = (
-                "No model found. A full calibration will be run:\n"
-                "  1. 9 fixed points (bootstrap)\n"
-                "  2. 60 random points spread across the screen\n\n"
-                "Follow the dots: keep still and focus on each one."
-            )
-        tk.Label(self, text=info, bg=config.BG, fg=config.FG2,
-                 font=config.FONT_SMALL, justify="left",
-                 wraplength=400).pack(padx=30, pady=8)
-
-        self._status_var = tk.StringVar(value="")
-        tk.Label(self, textvariable=self._status_var,
+        # Title
+        tk.Label(outer, text="Eye Tracker Setup",
                  bg=config.BG, fg=config.ACCENT,
-                 font=config.FONT_SMALL).pack(pady=6)
+                 font=("Segoe UI", 20, "bold")).pack(pady=(0, 6))
 
-        btn_frame = tk.Frame(self, bg=config.BG)
-        btn_frame.pack(pady=16)
+        tk.Label(outer,
+                 text="Follow the dots on screen to train your gaze model.",
+                 bg=config.BG, fg=config.FG2,
+                 font=config.FONT_SMALL).pack(pady=(0, 20))
 
-        lbl = "Improve Model" if (already and has_data) else "Start Calibration"
-        AccentButton(btn_frame, text=lbl,
-                     command=self._start_calibration).pack(side="left", padx=8)
+        # Info card
+        card = tk.Frame(outer, bg=config.BG2, padx=24, pady=18)
+        card.pack(fill="x", pady=(0, 20))
+
+        tk.Label(card, text="What to expect",
+                 bg=config.BG2, fg=config.ACCENT,
+                 font=config.FONT_BODY).pack(anchor="w", pady=(0, 10))
+
+        steps = [
+            ("49 dots", "arranged in a 7×7 grid across your screen"),
+            ("Keep still", "look at each dot while it pulses"),
+            ("Auto-train", "model is saved automatically when done"),
+        ]
+        for title, desc in steps:
+            row = tk.Frame(card, bg=config.BG2)
+            row.pack(anchor="w", pady=3)
+            tk.Label(row, text=title, bg=config.BG2, fg=config.FG,
+                     font=("Segoe UI", 12, "bold"), width=10,
+                     anchor="w").pack(side="left")
+            tk.Label(row, text=desc, bg=config.BG2, fg=config.FG2,
+                     font=config.FONT_SMALL).pack(side="left")
+
+        # Tips
+        tk.Label(outer,
+                 text="Sit 30–40 cm from the screen  ·  Press Esc to cancel",
+                 bg=config.BG, fg=config.FG2,
+                 font=config.FONT_SMALL).pack(pady=(0, 20))
+
+        # Status
+        self._status_var = tk.StringVar(value="")
+        tk.Label(outer, textvariable=self._status_var,
+                 bg=config.BG, fg=config.ACCENT,
+                 font=config.FONT_SMALL).pack(pady=(0, 12))
+
+        # Buttons
+        btn_row = tk.Frame(outer, bg=config.BG)
+        btn_row.pack()
+
+        AccentButton(btn_row, text="Start Calibration",
+                     command=self._start_calibration,
+                     padx=40, pady=16).pack(side="left", padx=(0, 12))
 
         if not self._first_time:
-            GhostButton(btn_frame, text="Back",
-                        command=lambda: self.master.navigate("main")).pack(
-                side="left", padx=8)
-
-        tk.Label(
-            self,
-            text="Tip: Sit ~50–70 cm from the camera.\n"
-                 "Press Esc during calibration to stop early.",
-            bg=config.BG, fg=config.FG2, font=config.FONT_SMALL,
-            justify="center",
-        ).pack(pady=(12, 0))
+            GhostButton(btn_row, text="Back",
+                        command=lambda: self.master.navigate("main"),
+                        padx=24, pady=16).pack(side="left")
 
     # ── Calibration flow ───────────────────────────────────────────────────
 
@@ -165,31 +157,10 @@ class CalibrationScreen(tk.Frame):
             gaze = controller._estimator
             controller.estimator_locked = True  # pause UI blink threads
 
-            # Load existing model + training data if available
-            existing_X, existing_y = None, None
-            session_num = 0
-            if user_id and has_calibration(user_id):
-                row = get_calibration(user_id)
-                try:
-                    gaze.load_model(row["model_path"])
-                except Exception:
-                    pass
-                existing_X, existing_y = _load_train_data(user_id)
-                session_num = (row["points_used"] or 0) // 30
-
-            # Run adaptive calibration (first session = 10 points, subsequent = 50)
-            # New user: 10 adaptive points (bootstrap already provides 50)
-            # Returning user: 50 adaptive points
-            n_pts = 10 if existing_X is None or len(existing_X) == 0 else 50
-            X, y, dots_shown = run_adaptive_calibration(
-                gaze,
-                num_random_points=n_pts,
-                retrain_every=10,
-                show_predictions=False,
-                camera_index=config.CAMERA_INDEX,
-                existing_X=existing_X,
-                existing_y=existing_y,
-            )
+            # 7×7 grid bootstrap for new user registration
+            from eyeremote.core.calibration.grid_calibration import run_grid_calibration
+            feats, targs = run_grid_calibration(gaze, camera_index=config.CAMERA_INDEX)
+            X, y, dots_shown = feats, targs, 49
 
             if len(X) == 0:
                 controller.estimator_locked = False
@@ -205,15 +176,6 @@ class CalibrationScreen(tk.Frame):
             model_path = config.MODELS_DIR / f"user_{user_id}.pkl"
             gaze.save_model(str(model_path))
             _save_train_data(user_id, X, y)
-
-            # Tune Kalman filter noise
-            if controller.smoother_type in ("kalman", "kalman_ema"):
-                try:
-                    smoother = KalmanSmoother(make_kalman())
-                    smoother.tune(gaze, camera_index=config.CAMERA_INDEX)
-                    save_tune_data(user_id, smoother.kf.measurementNoiseCov)
-                except Exception as e:
-                    print(f"[calibration] tune() skipped: {e}")
 
             # Auto accuracy test after calibration
             accuracy = run_accuracy_test(gaze, camera_index=config.CAMERA_INDEX)

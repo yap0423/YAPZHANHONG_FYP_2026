@@ -11,9 +11,7 @@ The UI interacts only with this class and the EventBus it exposes.
 from typing import Optional
 
 from eyeremote.core.gaze import GazeEstimator
-from eyeremote.core.filters import (
-    make_kalman, KalmanSmoother, KalmanEMASmoother, KDESmoother, NoSmoother
-)
+from eyeremote.core.filters import OneEuroSmoother
 
 from eyeremote.pipeline.event_bus import EventBus
 from eyeremote.pipeline.stages import GazeStage, SmoothingStage, GestureStage
@@ -29,23 +27,21 @@ class GazeController:
         self._estimator: Optional[GazeEstimator] = None
         self._runner: Optional[PipelineRunner] = None
         self._action_exec: Optional[ActionExecutor] = None
-        self._tune_cov = None
-
         # ── Runtime settings (update before or during run) ─────────────────
-        self.smoother_type: str = "none"   # kalman | kalman_ema | kde | none
+
         self.model_type: str = "ridge"
         self.mode: str = "dwell"
         self.dwell_time: float = 0.8
-        self.dwell_radius: int = 60
+        self.dwell_radius: int = 80
         self.edge_scroll_zone: int = 108  # ~10% of 1080p screen
         self.scroll_cooldown: float = 0.2   # seconds between scroll events
-        self.corner_hide_hold: float = 1.0  # seconds to hold top-left corner
         self.right_click_gesture: str = "double_blink"
         self.camera_index: int = 0
         self.audio_enabled: bool = True
         self.ui_hover_ms: int = 1200      # DwellButton hover time in ms
         self.active_tool: str = "default"  # mirrors toolbar selection
         self.estimator_locked: bool = False  # True while calibration uses the estimator
+        self.lock_active: bool = False       # True when user has activated the lock gesture
 
         # ── Internal status (updated via bus subscriptions) ────────────────
         self._status = {
@@ -58,43 +54,21 @@ class GazeController:
         self.bus.on("face_lost",     self._on_face_lost)
         self.bus.on("face_detected", self._on_face_detected)
         self.bus.on("blink_raw",     self._on_blink_raw)
-        self.bus.on("fps_update",    self._on_fps)
-        self.bus.on("face_lost",     self._on_face_lost)
-        self.bus.on("face_detected", self._on_face_detected)
-        self.bus.on("blink_raw",     self._on_blink_raw)
         self.bus.on("gaze_smoothed", self._on_gaze)
 
     # ── Model loading ──────────────────────────────────────────────────────
 
     def _make_smoother(self):
-        import pyautogui
-        sw, sh = pyautogui.size()
-        if self.smoother_type == "kalman_ema":
-            smoother = KalmanEMASmoother(make_kalman())
-        elif self.smoother_type == "kde":
-            return KDESmoother(sw, sh)
-        elif self.smoother_type == "none":
-            return NoSmoother()
-        else:
-            smoother = KalmanSmoother(make_kalman())
-
-        # Apply saved tune data if available (Kalman-based smoothers only)
-        if hasattr(smoother, "kf") and self._tune_cov is not None:
-            smoother.kf.measurementNoiseCov = self._tune_cov
-
-        return smoother
+        return OneEuroSmoother(min_cutoff=8.0, beta=0.001)
 
     def load_model(self, model_path: str) -> None:
         # Reuse the existing GazeEstimator (and its FaceLandmarker) if one exists.
         # Only the sklearn gaze prediction model needs to be swapped — the FaceLandmarker
         # is expensive to recreate and crashes if two instances exist simultaneously.
         if self._estimator is None:
-            self._estimator = GazeEstimator(model_name=self.model_type)
+            self._estimator = GazeEstimator(model_name=self.model_type,
+                                            blink_threshold_ratio=0.65)
         self._estimator.load_model(model_path)
-
-    def load_tune(self, user_id: int) -> None:
-        from eyeremote.ui.calibration import load_tune_data
-        self._tune_cov = load_tune_data(user_id)
 
     def is_loaded(self) -> bool:
         return self._estimator is not None
@@ -117,7 +91,6 @@ class GazeController:
             dwell_radius=self.dwell_radius,
             edge_scroll_zone=self.edge_scroll_zone,
             scroll_cooldown=self.scroll_cooldown,
-            corner_hide_hold=self.corner_hide_hold,
             right_click_gesture=self.right_click_gesture,
         )
 
@@ -148,6 +121,13 @@ class GazeController:
         if self._action_exec:
             self._action_exec.blocked = blocked
 
+    def set_dwell_blocked(self, blocked: bool) -> None:
+        """Suppress dwell ring and sound (e.g. while keyboard is active)."""
+        if self._runner:
+            for stage in self._runner.stages:
+                if isinstance(stage, GestureStage):
+                    stage.dwell_blocked = blocked
+
     # ── Status (for UI convenience) ────────────────────────────────────────
 
     def get_status(self) -> dict:
@@ -164,13 +144,7 @@ class GazeController:
             self._action_exec._drag_anchored = False
 
         self.active_tool = tool
-        # Map tool to gesture mode
-        if tool == "scroll":
-            self.mode = "move"
-        elif tool == "left_click":
-            self.mode = "blink"
-        else:
-            self.mode = "dwell"
+        self.mode = "dwell"
         self.apply_settings()
 
     def apply_settings(self) -> None:
@@ -186,7 +160,6 @@ class GazeController:
                     stage.dwell_radius = self.dwell_radius
                     stage.edge_scroll_zone = self.edge_scroll_zone
                     stage._scroll_cooldown = self.scroll_cooldown
-                    stage.corner_hide_hold = self.corner_hide_hold
                     stage.right_click_gesture = self.right_click_gesture
         if self._action_exec:
             self._action_exec.audio_enabled = self.audio_enabled

@@ -39,7 +39,7 @@ def init_db() -> None:
                 model_path     TEXT    NOT NULL,
                 screen_width   INTEGER NOT NULL,
                 screen_height  INTEGER NOT NULL,
-                points_used    INTEGER DEFAULT 9,
+                points_used    INTEGER DEFAULT 49,
                 calibrated_date DATETIME DEFAULT CURRENT_TIMESTAMP,
                 FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
             );
@@ -47,7 +47,6 @@ def init_db() -> None:
             CREATE TABLE IF NOT EXISTS settings (
                 id               INTEGER PRIMARY KEY AUTOINCREMENT,
                 user_id          INTEGER NOT NULL UNIQUE,
-                filter_type      TEXT    DEFAULT 'none',
                 model_type       TEXT    DEFAULT 'ridge',
                 audio_feedback   INTEGER DEFAULT 1,
                 camera_index     INTEGER DEFAULT 0,
@@ -61,16 +60,11 @@ def init_db() -> None:
                 id                 INTEGER PRIMARY KEY AUTOINCREMENT,
                 user_id            INTEGER NOT NULL UNIQUE,
                 dwell_threshold    REAL    DEFAULT 0.8,
-                blink_pattern      TEXT    DEFAULT 'double',
-                blink_timeout      REAL    DEFAULT 0.5,
                 toolbar_order      TEXT    DEFAULT NULL,
-                tool_right_click   TEXT    DEFAULT 'dwell',
-                tool_left_click    TEXT    DEFAULT 'blink',
-                tool_scroll        TEXT    DEFAULT 'edge',
                 tool_scroll_zone   INTEGER DEFAULT 10,
                 tool_scroll_speed  INTEGER DEFAULT 200,
-                tool_drag_drop     TEXT    DEFAULT 'dwell',
-                tool_keyboard      TEXT    DEFAULT 'dwell',
+                left_blink_hold    REAL    DEFAULT 2.0,
+                right_blink_hold   REAL    DEFAULT 2.0,
                 updated_date       DATETIME DEFAULT CURRENT_TIMESTAMP,
                 FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
             );
@@ -84,24 +78,27 @@ def init_db() -> None:
             conn.execute("ALTER TABLE calibration ADD COLUMN accuracy_date DATETIME DEFAULT NULL")
         except Exception:
             pass
+        # Migrations for existing DBs — add columns introduced after initial schema
+        for col, defn in [
+            ("left_blink_hold",  "REAL    DEFAULT 2.0"),
+            ("right_blink_hold", "REAL    DEFAULT 2.0"),
+            ("tool_scroll_zone", "INTEGER DEFAULT 10"),
+            ("tool_scroll_speed","INTEGER DEFAULT 200"),
+        ]:
+            try:
+                conn.execute(f"ALTER TABLE toolbox ADD COLUMN {col} {defn}")
+            except Exception:
+                pass
+        # Remove "scroll" from any saved toolbar_order
         try:
-            conn.execute("ALTER TABLE toolbox ADD COLUMN left_blink_hold REAL DEFAULT 2.0")
-        except Exception:
-            pass
-        try:
-            conn.execute("ALTER TABLE toolbox ADD COLUMN right_blink_hold REAL DEFAULT 2.0")
-        except Exception:
-            pass
-        try:
-            conn.execute("ALTER TABLE toolbox ADD COLUMN tool_scroll_zone INTEGER DEFAULT 30")
-        except Exception:
-            pass
-        try:
-            conn.execute("ALTER TABLE toolbox ADD COLUMN tool_scroll_speed INTEGER DEFAULT 200")
-        except Exception:
-            pass
-        try:
-            conn.execute("ALTER TABLE toolbox ADD COLUMN corner_hide_hold REAL DEFAULT 1.0")
+            import json as _json
+            rows = conn.execute("SELECT user_id, toolbar_order FROM toolbox WHERE toolbar_order IS NOT NULL").fetchall()
+            for uid, raw in rows:
+                order = _json.loads(raw)
+                cleaned = [k for k in order if k != "scroll"]
+                if len(cleaned) != len(order):
+                    conn.execute("UPDATE toolbox SET toolbar_order=? WHERE user_id=?",
+                                 (_json.dumps(cleaned), uid))
         except Exception:
             pass
 

@@ -3,7 +3,6 @@ Screen 9 — Settings Panel (inside main page content area).
 Gaze-friendly: all controls use DwellButton — no sliders, checkboxes or radio buttons.
 """
 
-import threading
 import tkinter as tk
 from pathlib import Path
 
@@ -30,8 +29,6 @@ class SettingsPanelInner(tk.Frame):
 
         # ── Load values ────────────────────────────────────────────────────
         self._audio_on      = tk.BooleanVar(value=bool(s["audio_feedback"]) if s else True)
-        self._filter_var    = tk.StringVar(value=(s["filter_type"] or "none") if s else "none")
-        self._model_var     = tk.StringVar(value="ridge")
         self._hover_var     = tk.DoubleVar(value=round((int(s["ui_hover_ms"]) if s and s["ui_hover_ms"] else 1200) / 1000, 1))
         self._timeout_var   = tk.IntVar(value=int(s["face_timeout"]) if s and s["face_timeout"] else 60)
 
@@ -91,44 +88,14 @@ class SettingsPanelInner(tk.Frame):
         # ── Gaze Control ─────────────────────────────────────────────────────
         self._sec(p, "Gaze Control")
 
-        # Smoothing filter — plain language buttons with hint text
-        _SMOOTH_OPTIONS = [
-            ("none",       "Off",    "Raw gaze, no smoothing"),
-            ("kalman",     "Light",  "Steady cursor, feels natural"),
-            ("kalman_ema", "Smooth", "Very steady, slight delay"),
-            ("kde",        "Strong", "Most stable, slower response"),
-        ]
-        cur_smooth = self._filter_var.get()
-        _smooth_vals = [v for v, _, _ in _SMOOTH_OPTIONS]
-        self._smooth_pos = tk.IntVar(value=_smooth_vals.index(cur_smooth) if cur_smooth in _smooth_vals else 1)
-
-        self._label_row(p, "Cursor Smoothing")
-        smooth_row = tk.Frame(p, bg=config.BG)
-        smooth_row.pack(fill="x", padx=24, pady=(0, 2))
-        smooth_hint = tk.Label(p, text=_SMOOTH_OPTIONS[self._smooth_pos.get()][2],
-                               bg=config.BG, fg=config.FG2, font=config.FONT_SMALL)
-        smooth_hint.pack(anchor="w", padx=24, pady=(0, 6))
-        smooth_btns = {}
-
-        def _refresh_smooth(pos):
-            for i, b in smooth_btns.items():
-                b.configure(bg=config.ACCENT if i == pos else config.BTN_BG,
-                            fg="#0D1B2A"   if i == pos else config.FG)
-            self._filter_var.set(_SMOOTH_OPTIONS[pos][0])
-            self._smooth_pos.set(pos)
-            smooth_hint.config(text=_SMOOTH_OPTIONS[pos][2])
-
-        for i, (val, lbl, hint) in enumerate(_SMOOTH_OPTIONS):
-            b = DwellButton(smooth_row, text=lbl, padx=14, pady=8,
-                            command=lambda i=i: _refresh_smooth(i),
-                            bg=config.BTN_BG, fg=config.FG, font=config.FONT_BTN)
-            b.pack(side="left", padx=(0, 4), expand=True, fill="x")
-            smooth_btns[i] = b
-        _refresh_smooth(self._smooth_pos.get())
-
-        # Gaze model — Ridge only
+        # Gaze model — fixed
         self._label_row(p, "Gaze Model")
-        tk.Label(p, text="Ridge Regression — Optimised for high-dimensional gaze features",
+        tk.Label(p, text="Ridge Regression  —  fixed",
+                 bg=config.BG, fg=config.FG2, font=config.FONT_SMALL).pack(anchor="w", padx=24, pady=(0, 6))
+
+        # Gaze filter — fixed
+        self._label_row(p, "Gaze Filter")
+        tk.Label(p, text="One Euro Filter  —  min_cutoff=8.0, beta=0.001",
                  bg=config.BG, fg=config.FG2, font=config.FONT_SMALL).pack(anchor="w", padx=24, pady=(0, 6))
 
         # Button hover time stepper
@@ -277,12 +244,6 @@ class SettingsPanelInner(tk.Frame):
     # ── Actions ─────────────────────────────────────────────────────────────
 
     def _save(self):
-        new_model  = self._model_var.get()
-        new_filter = self._filter_var.get()
-        model_changed  = self._uid and new_model  != controller.model_type
-        filter_changed = new_filter != controller.smoother_type
-        needs_tune = filter_changed and new_filter in ("kalman", "kalman_ema")
-
         self._save_btn.configure(state="disabled")
         self._save_status.config(text="Saving…", fg=config.FG2)
         self.update()
@@ -292,170 +253,25 @@ class SettingsPanelInner(tk.Frame):
                 self._uid,
                 camera_index=self._cam_index(),
                 audio_feedback=int(self._audio_on.get()),
-                filter_type=new_filter,
-                model_type=new_model,
                 face_timeout=int(self._timeout_var.get()),
                 ui_hover_ms=int(round(float(self._hover_var.get()) * 1000)),
             )
-        controller.camera_index  = self._cam_index()
+        new_cam = self._cam_index()
+        cam_changed = new_cam != controller.camera_index
+        controller.camera_index  = new_cam
         controller.audio_enabled = bool(self._audio_on.get())
-        controller.smoother_type = new_filter
-        controller.model_type    = new_model
         controller.ui_hover_ms   = int(round(float(self._hover_var.get()) * 1000))
         controller.apply_settings()
 
-        if model_changed and needs_tune:
-            self._save_status.config(text="Retraining model…", fg=config.FG2)
-            threading.Thread(
-                target=self._retrain_then_tune, args=(new_model, new_filter), daemon=True
-            ).start()
-        elif model_changed:
-            self._save_status.config(text="Retraining model…", fg=config.FG2)
-            threading.Thread(target=self._retrain, args=(new_model,), daemon=True).start()
-        elif needs_tune:
-            self._save_status.config(text="✓ Saved  —  starting filter tune…", fg=config.FG2)
-            self._save_btn.configure(state="normal")
-            self.after(500, lambda: self._launch_tune(new_filter))
-        else:
-            if filter_changed and controller.is_running() and controller.is_loaded():
-                controller.stop()
-                try:
-                    controller.start()
-                except Exception as e:
-                    print(f"[settings] restart failed: {e}")
-            self._save_status.config(text="✓ Saved", fg=config.ACCENT)
-            self._save_btn.configure(state="normal")
-            self.after(2000, lambda: self._save_status.config(text=""))
+        if cam_changed:
+            from eyeremote.shared_camera import shared_camera
+            controller.stop()
+            shared_camera.stop()
+            shared_camera.start(new_cam)
 
-    def _retrain(self, model_type: str):
-        try:
-            from eyeremote.ui.calibration import _load_train_data, _save_train_data
-            from eyeremote.core.models import create_model
-            import pyautogui
-            from eyeremote.database import save_calibration as _save_calib
-
-            X, y = _load_train_data(self._uid)
-            if X is None or len(X) == 0:
-                self.after(0, lambda: self._retrain_done(False, "No training data found"))
-                return
-
-            model = create_model(model_type)
-            model.train(X, y)
-            model_path = config.MODELS_DIR / f"user_{self._uid}.pkl"
-            model.save(str(model_path))
-            sw, sh = pyautogui.size()
-            _save_calib(self._uid, str(model_path), sw, sh, points_used=len(y))
-            controller.load_model(str(model_path))
-            self.after(0, lambda: self._retrain_done(True, None))
-        except Exception as e:
-            self.after(0, lambda: self._retrain_done(False, str(e)))
-
-    def _retrain_done(self, ok: bool, err: str):
-        if ok:
-            self._save_status.config(text="✓ Saved & model retrained", fg=config.ACCENT)
-        else:
-            self._save_status.config(text=f"✓ Saved  (retrain failed: {err})", fg="#ff9800")
+        self._save_status.config(text="✓ Saved", fg=config.ACCENT)
         self._save_btn.configure(state="normal")
-        self.after(3000, lambda: self._save_status.config(text=""))
-
-    def _retrain_then_tune(self, model_type: str, filter_type: str):
-        """Retrain first, then immediately run filter tune on the same thread."""
-        try:
-            from eyeremote.ui.calibration import _load_train_data
-            from eyeremote.core.models import create_model
-            import pyautogui
-            from eyeremote.database import save_calibration as _save_calib
-
-            X, y = _load_train_data(self._uid)
-            if X is None or len(X) == 0:
-                self.after(0, lambda: self._retrain_done(False, "No training data found"))
-                return
-
-            model = create_model(model_type)
-            model.train(X, y)
-            model_path = config.MODELS_DIR / f"user_{self._uid}.pkl"
-            model.save(str(model_path))
-            sw, sh = pyautogui.size()
-            _save_calib(self._uid, str(model_path), sw, sh, points_used=len(y))
-            controller.load_model(str(model_path))
-        except Exception as e:
-            self.after(0, lambda: self._retrain_done(False, str(e)))
-            return
-        self.after(0, lambda: self._launch_tune(filter_type, after_retrain=True))
-
-    # ── Filter tuning ────────────────────────────────────────────────────────
-
-    def _launch_tune(self, filter_type: str, after_retrain: bool = False):
-        """Stop controller + camera, then run Kalman tune in background thread."""
-        root = self.winfo_toplevel()
-        ms = getattr(root, "current_frame", None)
-        controller.stop()
-        if ms and hasattr(ms, "_stop_camera"):
-            ms._stop_camera()
-        if ms and hasattr(ms, "_home_panel_ref") and ms._home_panel_ref:
-            ms._home_panel_ref._cancel_countdown()
-        root.withdraw()
-        self._save_status.config(text="Tuning filter… follow the dots", fg=config.FG2)
-        threading.Thread(
-            target=self._run_tune, args=(filter_type, after_retrain), daemon=True
-        ).start()
-
-    def _run_tune(self, filter_type: str, after_retrain: bool):
-        try:
-            from eyeremote.core.filters import make_kalman, KalmanSmoother, KalmanEMASmoother
-            import cv2
-
-            if filter_type == "kalman_ema":
-                smoother = KalmanEMASmoother(make_kalman())
-            else:
-                smoother = KalmanSmoother(make_kalman())
-
-            smoother.tune(controller._estimator, camera_index=controller.camera_index)
-            cv2.destroyAllWindows()
-            cv2.waitKey(1)
-
-            cov = smoother.kf.measurementNoiseCov
-            controller._tune_cov = cov
-            if self._uid is not None:
-                from eyeremote.ui.calibration import save_tune_data
-                save_tune_data(self._uid, cov)
-            tuned = True
-        except Exception as e:
-            print(f"[filter_tune] {e}")
-            import cv2
-            cv2.destroyAllWindows()
-            cv2.waitKey(1)
-            tuned = False
-
-        try:
-            self.after(0, lambda: self._tune_done(tuned, after_retrain))
-        except Exception:
-            # Widget destroyed before tune finished — restore window directly
-            root = self.winfo_toplevel()
-            try:
-                root.deiconify()
-            except Exception:
-                pass
-
-    def _tune_done(self, tuned: bool, after_retrain: bool):
-        root = self.winfo_toplevel()
-        root.deiconify()
-        ms = getattr(root, "current_frame", None)
-        if ms and hasattr(ms, "_start_camera"):
-            root.after(300, ms._start_camera)
-        # Restart controller so new smoother (with tuned cov) is active immediately
-        if controller.is_loaded():
-            try:
-                controller.start()
-            except Exception:
-                pass
-
-        prefix = "✓ Saved & retrained" if after_retrain else "✓ Saved"
-        if tuned:
-            self._save_status.config(text=f"{prefix} & filter tuned", fg=config.ACCENT)
-        else:
-            self._save_status.config(text=f"{prefix}  (tune skipped)", fg="#ff9800")
-        self.after(3000, lambda: self._save_status.config(text=""))
+        self.after(2000, lambda: self._save_status.config(text=""))
 
     def _delete_account(self):
         if not self._uid:

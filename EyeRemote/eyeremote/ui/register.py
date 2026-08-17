@@ -202,9 +202,16 @@ class RegisterScreen(tk.Frame):
         # Distance status
         dist_cm = get_head_distance(frame)
         if dist_cm > 0:
-            sym = "✓" if dist_cm <= 30 else "✗"
-            colour = config.GREEN if dist_cm <= 30 else config.RED
-            self._dist_var.set(f"📏 Distance: {dist_cm:.0f} cm  (≤30 cm) {sym}")
+            if 30 <= dist_cm <= 40:
+                sym, colour = "✓", config.GREEN
+                hint = f"{dist_cm:.0f} cm"
+            elif dist_cm < 30:
+                sym, colour = "✗", config.RED
+                hint = f"{dist_cm:.0f} cm  (move back)"
+            else:
+                sym, colour = "✗", config.RED
+                hint = f"{dist_cm:.0f} cm  (move closer)"
+            self._dist_var.set(f"📏 Distance: {hint}  (30–40 cm) {sym}")
             self._dist_label.config(fg=colour)
         else:
             self._dist_var.set("📏 Distance: —")

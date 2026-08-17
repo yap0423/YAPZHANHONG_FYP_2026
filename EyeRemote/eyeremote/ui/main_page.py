@@ -37,9 +37,18 @@ class MainScreen(tk.Frame):
         self._LEFT_BLINK_HOLD  = 2.0   # seconds
         self._blink_thread_busy = False  # serialise UI blink-detection threads
 
-        # Right-eye long blink toggle (≥2s) — collapse/restore
+        # Right-eye hold — collapse/restore (configurable duration)
         self._right_blink_start: float = 0.0
-        self._RIGHT_BLINK_HOLD  = 2.0   # seconds
+        self._RIGHT_BLINK_HOLD = 2.0
+
+        # Both-eyes state — suppresses individual holds
+        self._both_eyes_closed: bool = False
+        self._right_is_blinking: bool = False
+        self._left_is_blinking: bool = False
+
+        # Double blink — toggle collapse/restore
+        self._dbl_blink_in: bool = False
+        self._dbl_blink_times: list = []
 
         self._keyboard_panel = None   # pre-warmed below
 
@@ -48,6 +57,7 @@ class MainScreen(tk.Frame):
         self._start_camera()
         self._load_panel("home")
         self._gaze_cursor = GazeCursor(master)
+
         self._subscribe_events()
 
         # Keyboard panel pre-warmed by LoadingScreen before we got here;
@@ -64,8 +74,8 @@ class MainScreen(tk.Frame):
         if settings:
             controller.camera_index  = settings["camera_index"]
             controller.audio_enabled = bool(settings["audio_feedback"])
-            controller.smoother_type = settings["filter_type"] or "none"
-            controller.model_type    = settings["model_type"]  or "ridge"
+
+            controller.model_type    = settings["model_type"] or "ridge"
             controller.ui_hover_ms   = int(settings["ui_hover_ms"]) if settings["ui_hover_ms"] else 1200
         toolbox = get_toolbox(uid)
         if toolbox:
@@ -74,8 +84,6 @@ class MainScreen(tk.Frame):
                 self._LEFT_BLINK_HOLD  = float(toolbox["left_blink_hold"])
             if toolbox["right_blink_hold"]:
                 self._RIGHT_BLINK_HOLD = float(toolbox["right_blink_hold"])
-            if toolbox["corner_hide_hold"]:
-                controller.corner_hide_hold = float(toolbox["corner_hide_hold"])
             sh = self.master.winfo_screenheight()
             zone_pct = int(toolbox["tool_scroll_zone"]) if toolbox["tool_scroll_zone"] else 10
             controller.edge_scroll_zone = int(sh * zone_pct / 100)
@@ -88,7 +96,6 @@ class MainScreen(tk.Frame):
         calib = get_calibration(uid)
         try:
             controller.load_model(calib["model_path"])
-            controller.load_tune(uid)
         except Exception as e:
             notification.toast(f"Model load error: {e}", "error")
 
@@ -230,6 +237,12 @@ class MainScreen(tk.Frame):
             tk.Label(status_bar, textvariable=var, bg=config.BG2, fg=config.FG2,
                      font=config.FONT_SMALL).pack(side="left", padx=10)
 
+        self._hold_hint_var = tk.StringVar(value="")
+        self._hold_hint_lbl = tk.Label(status_bar, textvariable=self._hold_hint_var,
+                                       bg=config.BG2, fg=config.ACCENT,
+                                       font=config.FONT_SMALL)
+        self._hold_hint_lbl.pack(side="right", padx=10)
+
 
 
         # Content frame (fills remaining centre space)
@@ -353,11 +366,14 @@ class MainScreen(tk.Frame):
         bus.on("pipeline_started", self._on_started,        threadsafe=True)
         bus.on("pipeline_stopped", self._on_stopped,        threadsafe=True)
         bus.on("gaze_smoothed",    self._on_gaze_smoothed,  threadsafe=True)
+        bus.on("dwell_progress",   self._on_dwell_progress, threadsafe=True)
+        bus.on("hide_cursor",      self._on_hide_cursor,    threadsafe=True)
+        bus.on("cursor_lift",      self._on_cursor_lift,    threadsafe=True)
+        bus.on("drag_state",       self._on_drag_state,     threadsafe=True)
         bus.on("camera_frame",     self._on_pipeline_frame, threadsafe=True)
         bus.on("left_blink_state",  self._on_left_blink_state,  threadsafe=True)
         bus.on("right_blink_state", self._on_right_blink_state, threadsafe=True)
-        bus.on("corner_tl_hold",    self._on_corner_tl_hold,    threadsafe=True)
-        bus.on("corner_br_hold",    self._on_corner_br_hold,    threadsafe=True)
+        bus.on("blink_raw",         self._on_double_blink,      threadsafe=True)
 
     def _unsubscribe_events(self):
         bus = controller.bus
@@ -367,23 +383,37 @@ class MainScreen(tk.Frame):
         bus.off("pipeline_started", self._on_started)
         bus.off("pipeline_stopped", self._on_stopped)
         bus.off("gaze_smoothed",    self._on_gaze_smoothed)
+        bus.off("dwell_progress",   self._on_dwell_progress)
+        bus.off("hide_cursor",      self._on_hide_cursor)
+        bus.off("cursor_lift",      self._on_cursor_lift)
+        bus.off("drag_state",       self._on_drag_state)
         bus.off("camera_frame",     self._on_pipeline_frame)
         bus.off("left_blink_state",  self._on_left_blink_state)
         bus.off("right_blink_state", self._on_right_blink_state)
-        bus.off("corner_tl_hold",    self._on_corner_tl_hold)
-        bus.off("corner_br_hold",    self._on_corner_br_hold)
+        bus.off("blink_raw",         self._on_double_blink)
 
     def _on_right_blink_state(self, is_blinking: bool) -> None:
         import time
         now = time.time()
+        self._right_is_blinking = is_blinking
+        self._update_both_eyes_hold(now)
         if is_blinking:
             if self._right_blink_start == 0.0:
                 self._right_blink_start = now
+            elif not self._both_eyes_closed:
+                held = now - self._right_blink_start
+                pct = min(int(held / self._RIGHT_BLINK_HOLD * 100), 99)
+                hint = f"👁L  Collapse / Restore  {pct}%"
+                self._hold_hint_var.set(hint)
+                controller.bus.emit("blink_hold_progress", text=hint)
         else:
             if self._right_blink_start > 0.0:
                 held = now - self._right_blink_start
                 self._right_blink_start = 0.0
-                if held >= self._RIGHT_BLINK_HOLD:
+                was_both = self._both_eyes_closed
+                self._hold_hint_var.set("")
+                controller.bus.emit("blink_hold_progress", text="")
+                if not was_both and held >= self._RIGHT_BLINK_HOLD:
                     if self.master.winfo_viewable():
                         self._collapse()
                     else:
@@ -392,15 +422,29 @@ class MainScreen(tk.Frame):
     def _on_left_blink_state(self, is_blinking: bool) -> None:
         import time
         now = time.time()
+        self._left_is_blinking = is_blinking
+        self._update_both_eyes_hold(now)
         if is_blinking:
             if self._left_blink_start == 0.0:
                 self._left_blink_start = now
+            elif not self._both_eyes_closed:
+                held = now - self._left_blink_start
+                pct = min(int(held / self._LEFT_BLINK_HOLD * 100), 99)
+                hint = f"👁R  Start / Pause Gaze  {pct}%"
+                self._hold_hint_var.set(hint)
+                controller.bus.emit("blink_hold_progress", text=hint)
         else:
             if self._left_blink_start > 0.0:
                 held = now - self._left_blink_start
                 self._left_blink_start = 0.0
-                if held >= self._LEFT_BLINK_HOLD:
+                self._hold_hint_var.set("")
+                controller.bus.emit("blink_hold_progress", text="")
+                if not self._both_eyes_closed and held >= self._LEFT_BLINK_HOLD:
                     self._toggle_gaze()
+
+    def _update_both_eyes_hold(self, now: float) -> None:
+        both = self._right_is_blinking and self._left_is_blinking
+        self._both_eyes_closed = both
 
     def _on_fps(self, fps: float) -> None:
         self._fps_var.set(f"FPS: {fps:.0f}")
@@ -431,10 +475,30 @@ class MainScreen(tk.Frame):
         if self._home_panel_ref is not None:
             self._home_panel_ref._start_countdown()
 
+    def _on_dwell_progress(self, progress: float) -> None:
+        self._gaze_cursor.set_progress(progress)
+
+    def _on_hide_cursor(self) -> None:
+        self._gaze_cursor.hide()
+
+    def _on_cursor_lift(self) -> None:
+        try:
+            self._gaze_cursor._win.lift()
+            self._gaze_cursor._win.attributes("-topmost", True)
+        except Exception:
+            pass
+
+    def _on_drag_state(self, active: bool) -> None:
+        self._gaze_cursor.set_drag(active)
+
     def _on_gaze_smoothed(self, x: int, y: int) -> None:
         self._gaze_cursor.move_to(x, y)
+        if not self._gaze_cursor.visible:
+            self._gaze_cursor.show()
+
         self._update_gaze_hover(x, y)
-        controller.set_input_blocked(self._gaze_over_app(x, y))
+        if not controller.lock_active:
+            controller.set_input_blocked(self._gaze_over_app(x, y))
 
     def _gaze_over_app(self, x: int, y: int) -> bool:
         """Return True if gaze is inside the EyeRemote main window or floating toolbar."""
@@ -468,13 +532,16 @@ class MainScreen(tk.Frame):
             rad = math.radians(deg)
             candidates.append((int(x + r * math.cos(rad)), int(y + r * math.sin(rad))))
 
-        # Search in main window and floating toolbar (if collapsed)
+        # Search in main window, floating toolbar, and floating keyboard
         search_roots = [self.master]
         tb = getattr(self, "_floating_toolbar", None)
         if tb is not None:
             try:
                 if tb.winfo_exists():
                     search_roots.append(tb)
+                    kb = getattr(tb, "_float_kb", None)
+                    if kb is not None and getattr(kb, "_win", None) and kb._win.winfo_exists():
+                        search_roots.append(kb._win)
             except Exception:
                 pass
 
@@ -556,6 +623,7 @@ class MainScreen(tk.Frame):
     def _toggle_lock(self):
         if self._gaze_locked():
             self._lock_active = False
+            controller.lock_active = False
             self._lock_btn.configure(text="🔒\nLock", fg=config.FG2)
             controller.set_input_blocked(False)
             for btn in list(self._nav_btns.values()) + self._lockable_btns:
@@ -563,6 +631,7 @@ class MainScreen(tk.Frame):
             notification.toast("Gaze input unlocked", "info")
         else:
             self._lock_active = True
+            controller.lock_active = True
             self._lock_btn.configure(text="🔓\nUnlock", fg=config.ACCENT)
             controller.set_input_blocked(True)
             for btn in list(self._nav_btns.values()) + self._lockable_btns:
@@ -617,25 +686,21 @@ class MainScreen(tk.Frame):
         except Exception:
             pass
 
-    def _on_corner_tl_hold(self) -> None:
-        """Top-left corner — collapse main interface / restore from floating toolbar."""
-        self.after(0, self._corner_tl_action)
+    def _on_double_blink(self, is_blink: bool) -> None:
+        import time
+        now = time.time()
+        if is_blink and not self._dbl_blink_in:
+            self._dbl_blink_in = True
+            self._dbl_blink_times.append(now)
+            self._dbl_blink_times = [t for t in self._dbl_blink_times if now - t < 3.0]
+            if len(self._dbl_blink_times) >= 3:
+                self._dbl_blink_times.clear()
+                self.after(0, self._corner_bl_action)
+        elif not is_blink:
+            self._dbl_blink_in = False
 
-    def _on_corner_br_hold(self) -> None:
-        """Bottom-right corner — hide/show floating toolbar (toolbar mode only)."""
-        self.after(0, self._corner_br_action)
 
-    def _corner_tl_action(self) -> None:
-        if getattr(self, "_floating_toolbar", None):
-            # In toolbar mode → restore main interface, destroy toolbar
-            self._restore()
-            notification.toast("Interface restored", "info")
-        else:
-            # In main interface → collapse to floating toolbar
-            self._collapse()
-            notification.toast("Collapsed — look top-left to restore", "info")
-
-    def _corner_br_action(self) -> None:
+    def _corner_bl_action(self) -> None:
         # Only works in toolbar mode
         if not getattr(self, "_floating_toolbar", None):
             return
@@ -645,13 +710,14 @@ class MainScreen(tk.Frame):
             except Exception:
                 pass
             self._toolbar_hidden = True
-            notification.toast("Toolbar hidden — look bottom-right to show", "info")
+            notification.toast("Toolbar hidden — triple blink to show", "info")
         else:
             try:
                 self._floating_toolbar.deiconify()
             except Exception:
                 pass
             self._toolbar_hidden = False
+            notification.toast("Toolbar visible", "info")
 
     def _close(self):
         controller.stop()
